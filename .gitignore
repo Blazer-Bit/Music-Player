@@ -1,0 +1,42 @@
+# Python and tooling outputs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local settings, caches, logs, and editor state
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.log
+*.tmp
+*.bak
+.offline_music_player*.json
+.offline_music_player_cache/
+cache/
+caches/
+
+# Music, downloads, and other user content
+downloads/
+music/
+Music/
+spotDL/
+*.mp3
+*.wav
+*.ogg
+*.flac
+*.m4a
+*.opus
+*.aac
+*.wma
+*.lrc
+*.m3u
+*.m3u8

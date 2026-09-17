@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import queue
-import random
 import re
 import signal
 import subprocess
@@ -21,9 +20,18 @@ from pathlib import Path
 from typing import Any, Final, Iterable, Optional
 from urllib.parse import parse_qs, urlparse
 
-import pygame
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+from playback_controller import (
+    CommandFailure,
+    PlaybackController,
+    PlaybackSnapshot,
+    PositionUpdate,
+    PygameMusicBackend,
+    RepeatMode,
+    TrackInfo,
+)
 
 try:
     from mutagen._file import File as MutagenFile  # type: ignore
@@ -49,28 +57,6 @@ APP_VERSION: Final[str] = "2.3.1"
 
 
 @dataclass(slots=True)
-class TrackInfo:
-    path: Path
-    duration: int = 0
-    title: str = ""
-    artist: str = ""
-    album: str = ""
-    # These are filled when metadata is read.  Keeping them with the track
-    # avoids resolving a path and rebuilding a string for every search or
-    # playlist redraw.
-    normalized_path: str = ""
-    search_blob: str = ""
-
-    @property
-    def filename(self) -> str:
-        return self.path.name
-
-    @property
-    def display_title(self) -> str:
-        return self.title or self.path.stem
-
-
-@dataclass(slots=True)
 class ImportCandidate:
     title: str
     artists: str
@@ -84,39 +70,21 @@ class ImportCandidate:
         return self.spotdl_query or f"{self.title} {self.artists}".strip() or self.url
 
 
-class RepeatMode:
-    OFF: Final[int] = 0
-    ALL: Final[int] = 1
-    ONE: Final[int] = 2
-
-    _LABELS: Final[dict[int, str]] = {
-        OFF: "Repeat: Off",
-        ALL: "Repeat: All",
-        ONE: "Repeat: One",
-    }
-
-    @classmethod
-    def next_mode(cls, current: int) -> int:
-        return (current + 1) % len(cls._LABELS)
-
-    @classmethod
-    def label(cls, mode: int) -> str:
-        return cls._LABELS.get(mode, cls._LABELS[cls.OFF])
-
-
 class MusicPlayer(tk.Tk):
     POLL_INTERVAL_MS: Final[int] = 200
     SEARCH_REFRESH_DELAY_MS: Final[int] = 125
-    PYGAME_END_EVENT: Final[int] = pygame.USEREVENT + 1
 
     def __init__(self) -> None:
         super().__init__()
         self._configure_logging()
         self._load_config()
-        self._init_pygame()
+        self._init_playback_controller()
         self._init_state()
         self._setup_style()
         self._setup_ui()
+        self._state_unsubscribe = self.controller.subscribe_state(self._on_playback_state)
+        self._position_unsubscribe = self.controller.subscribe_position(self._on_playback_position)
+        self._failure_unsubscribe = self.controller.subscribe_failures(self._on_playback_failure)
         self._bind_shortcuts()
         self.poll_job: Optional[str] = self.after(self.POLL_INTERVAL_MS, self._poll_pygame)
         self.restore_job: Optional[str] = self.after(250, self._restore_last_playlist_if_available)
@@ -157,10 +125,10 @@ class MusicPlayer(tk.Tk):
                 "excluded_paths": sorted(self.excluded_paths),
                 "favorites": sorted(self.favorite_paths),
                 "recent_tracks": self.recent_paths[:MAX_RECENT_TRACKS],
-                "volume": float(self.volume_var.get()) if hasattr(self, "volume_var") else 0.7,
-                "muted_volume_backup": float(self.muted_volume_backup),
-                "shuffle_enabled": self.shuffle_enabled,
-                "repeat_mode": self.repeat_mode,
+                "volume": self.controller.snapshot().volume,
+                "muted_volume_backup": self.controller.snapshot().muted_volume_backup,
+                "shuffle_enabled": self.controller.snapshot().shuffle_enabled,
+                "repeat_mode": self.controller.snapshot().repeat_mode,
                 "show_favorites_only": bool(self.show_favorites_only_var.get()) if hasattr(self, "show_favorites_only_var") else False,
             }
 
@@ -192,11 +160,41 @@ class MusicPlayer(tk.Tk):
         self.config_save_job = None
         self._save_config()
 
-    def _init_pygame(self) -> None:
-        pygame.mixer.pre_init(44100, -16, 2, buffer=1024 * 4)
-        pygame.init()
-        pygame.mixer.music.set_endevent(self.PYGAME_END_EVENT)
-        pygame.mixer.music.set_volume(self._initial_volume())
+    def _init_playback_controller(self) -> None:
+        raw_backup = self.config_data.get("muted_volume_backup", self._initial_volume() or 0.7)
+        try:
+            backup = max(0.01, min(1.0, float(raw_backup)))
+        except (TypeError, ValueError):
+            backup = 0.7
+        try:
+            repeat = int(self.config_data.get("repeat_mode", RepeatMode.OFF))
+        except (TypeError, ValueError):
+            repeat = RepeatMode.OFF
+        self.controller = PlaybackController(
+            PygameMusicBackend(), volume=self._initial_volume(), muted_volume_backup=backup,
+            shuffle_enabled=bool(self.config_data.get("shuffle_enabled", False)), repeat_mode=repeat,
+        )
+        self.controller.start()
+
+    @property
+    def tracks(self) -> tuple[TrackInfo, ...]:
+        return self.controller.tracks
+
+    @property
+    def current_index(self) -> int:
+        return self.controller.snapshot().current_index
+
+    @property
+    def is_paused(self) -> bool:
+        return self.controller.snapshot().status == "paused"
+
+    @property
+    def shuffle_enabled(self) -> bool:
+        return self.controller.snapshot().shuffle_enabled
+
+    @property
+    def repeat_mode(self) -> int:
+        return self.controller.snapshot().repeat_mode
 
     def _initial_volume(self) -> float:
         raw = self.config_data.get("volume", 0.7)
@@ -208,7 +206,6 @@ class MusicPlayer(tk.Tk):
         return 0.7
 
     def _init_state(self) -> None:
-        self.tracks: list[TrackInfo] = []
         self.filtered_indices: list[int] = []
         self.visible_positions: dict[int, int] = {}
         self.scan_queue: queue.Queue[tuple[int, str, list[TrackInfo]]] = queue.Queue()
@@ -221,35 +218,11 @@ class MusicPlayer(tk.Tk):
         self.album_art_queue: queue.Queue[tuple[int, Optional[bytes]]] = queue.Queue()
         self.album_art_request_id = 0
 
-        self.current_index: int = -1
         self.preview_index: Optional[int] = None
-        self.is_paused: bool = False
-        self.user_stopped: bool = False
-        self.shuffle_enabled: bool = bool(self.config_data.get("shuffle_enabled", False))
-        raw_repeat_mode = self.config_data.get("repeat_mode", RepeatMode.OFF)
-        if isinstance(raw_repeat_mode, (int, float, str)):
-            try:
-                self.repeat_mode = int(raw_repeat_mode)
-            except ValueError:
-                self.repeat_mode = RepeatMode.OFF
-        else:
-            self.repeat_mode = RepeatMode.OFF
-        if self.repeat_mode not in (RepeatMode.OFF, RepeatMode.ALL, RepeatMode.ONE):
-            self.repeat_mode = RepeatMode.OFF
-        self.shuffle_order: Optional[list[int]] = None
-
         self.is_seeking: bool = False
-        self.seek_offset_secs: float = 0.0
         self.album_art: Optional[object] = None
-
-        raw_backup = self.config_data.get("muted_volume_backup", self._initial_volume() or 0.7)
-        if isinstance(raw_backup, (int, float, str)):
-            try:
-                self.muted_volume_backup = max(0.01, min(1.0, float(raw_backup)))
-            except ValueError:
-                self.muted_volume_backup = 0.7
-        else:
-            self.muted_volume_backup = 0.7
+        self._last_playback_generation = -1
+        self._last_queue_revision = -1
 
         favorites = self.config_data.get("favorites", [])
         self.favorite_paths: set[str] = set(str(p) for p in favorites) if isinstance(favorites, list) else set()
@@ -1808,12 +1781,9 @@ class MusicPlayer(tk.Tk):
         if not messagebox.askyesno("Clear Playlist", "Remove all tracks from the playlist?"):
             return
         self._begin_playlist_operation("replace")
-        self._stop_music_safely(mark_user_stopped=True)
-        self.tracks.clear()
+        self.controller.replace_queue([])
         self.filtered_indices.clear()
-        self.current_index = -1
         self.preview_index = None
-        self.shuffle_order = None
         self.library_folders.clear()
         self.excluded_paths.clear()
         self.listbox.delete(0, tk.END)
@@ -1973,6 +1943,11 @@ class MusicPlayer(tk.Tk):
     def _make_track_info(self, path: Path) -> TrackInfo:
         duration = 0
         title = artist = album = ""
+        try:
+            file_stat = path.stat()
+            file_size, mtime_ns = file_stat.st_size, file_stat.st_mtime_ns
+        except OSError:
+            file_size = mtime_ns = 0
         if MutagenFile:
             try:
                 meta = MutagenFile(path)
@@ -1991,6 +1966,8 @@ class MusicPlayer(tk.Tk):
             album=album,
             normalized_path=self._norm_path(path),
             search_blob=self._build_search_blob(path, title, artist, album),
+            file_size=file_size,
+            mtime_ns=mtime_ns,
         )
 
     def _read_tag_text(self, meta, keys: list[str]) -> str:
@@ -2036,17 +2013,14 @@ class MusicPlayer(tk.Tk):
         result_message: Optional[str] = None
 
         if mode == "replace":
-            self._stop_music_safely(mark_user_stopped=True)
-            self.tracks = new_tracks
-            self.current_index = 0 if self.tracks else -1
+            self.controller.replace_queue(new_tracks)
             self.preview_index = None
-            self.is_paused = False
-            self.seek_offset_secs = 0.0
             self._reset_time_display()
             self._update_now_playing_panel(self._current_track(), preview=bool(self.tracks))
             if not new_tracks:
                 result_message = "No supported audio files were found; the playlist is now empty."
         else:
+            merged_tracks = list(self.tracks)
             existing_by_path = {self._track_path_key(track): idx for idx, track in enumerate(self.tracks)}
             added = 0
             updated = 0
@@ -2056,19 +2030,16 @@ class MusicPlayer(tk.Tk):
                     continue
                 existing_index = existing_by_path.get(normalized)
                 if existing_index is None:
-                    existing_by_path[normalized] = len(self.tracks)
-                    self.tracks.append(track)
+                    existing_by_path[normalized] = len(merged_tracks)
+                    merged_tracks.append(track)
                     added += 1
                 else:
-                    self.tracks[existing_index] = track
+                    merged_tracks[existing_index] = track
                     updated += 1
-
-            if self.current_index == -1 and self.tracks:
-                self.current_index = 0
+            self.controller.sync_queue(merged_tracks)
+            if current_path is None and self.tracks:
                 self.preview_index = 0
                 self._update_now_playing_panel(self.tracks[0], preview=True)
-            if current_path:
-                self.current_index = self._index_for_path(current_path)
 
             if added and updated:
                 result_message = f"Added {added} and refreshed {updated} track(s)."
@@ -2088,13 +2059,12 @@ class MusicPlayer(tk.Tk):
                     break
             self.pending_import_highlight_paths.clear()
 
-        self.shuffle_order = None
         self._clear_status_message()
         self._refresh_playlist()
         if highlight_index is not None:
             self._select_visible_track(highlight_index)
             self.preview_index = highlight_index
-            if not pygame.mixer.music.get_busy():
+            if self.controller.snapshot().status == "stopped":
                 self._update_now_playing_panel(self.tracks[highlight_index], preview=True)
         if result_message:
             self._set_status_message(result_message, duration=3.0 if mode == "replace" and not new_tracks else 2.5)
@@ -2168,7 +2138,7 @@ class MusicPlayer(tk.Tk):
             self.preview_index = None
             self._update_favorite_button()
             return
-        if idx == self.current_index and (pygame.mixer.music.get_busy() or self.is_paused):
+        if idx == self.current_index and self.controller.snapshot().status != "stopped":
             self.preview_index = None
             self._update_now_playing_panel(self.tracks[idx], preview=False)
         else:
@@ -2190,13 +2160,11 @@ class MusicPlayer(tk.Tk):
             "album": lambda track: (track.album.lower(), track.artist.lower(), track.filename.lower()),
             "duration": lambda track: (track.duration, track.filename.lower()),
         }
-        self.tracks.sort(key=key_functions.get(key, key_functions["filename"]))
-        if current_path:
-            self.current_index = self._index_for_path(current_path)
+        sorted_tracks = sorted(self.tracks, key=key_functions.get(key, key_functions["filename"]))
+        self.controller.sync_queue(sorted_tracks)
         if preview_path:
             preview_index = self._index_for_path(preview_path)
             self.preview_index = preview_index if preview_index >= 0 else None
-        self.shuffle_order = None
         self._refresh_playlist()
         self._set_status_message(f"Sorted by {key}.", duration=2.0)
         self._schedule_config_save()
@@ -2206,35 +2174,24 @@ class MusicPlayer(tk.Tk):
         if idx is None:
             return
         removed_track = self.tracks[idx]
-        removed_current = idx == self.current_index
         self.excluded_paths.add(self._norm_path(removed_track.path))
-        self.tracks.pop(idx)
-
-        if removed_current:
-            self._stop_music_safely(mark_user_stopped=True)
-            self.current_index = min(idx, len(self.tracks) - 1)
-            self.is_paused = False
-            self.seek_offset_secs = 0.0
-            self._reset_time_display()
+        remaining = list(self.tracks)
+        remaining.pop(idx)
+        self.controller.sync_queue(remaining)
+        if self.preview_index is not None:
+            if idx == self.preview_index:
+                self.preview_index = None
+            elif idx < self.preview_index:
+                self.preview_index -= 1
+        if self.controller.snapshot().status == "stopped":
             self.preview_index = self.current_index if self.current_index >= 0 else None
             self._update_now_playing_panel(self._current_track(), preview=bool(self.tracks))
-        else:
-            if idx < self.current_index:
-                self.current_index -= 1
-            if self.preview_index is not None:
-                if idx == self.preview_index:
-                    self.preview_index = None
-                    self._update_now_playing_panel(self._current_track(), preview=not pygame.mixer.music.get_busy() and not self.is_paused)
-                elif idx < self.preview_index:
-                    self.preview_index -= 1
 
         if not self.tracks:
-            self.current_index = -1
             self.preview_index = None
             self.title(f"Offline Music Player v{APP_VERSION}")
             self._update_now_playing_panel(None)
 
-        self.shuffle_order = None
         self._refresh_playlist()
         self._set_status_message(f"Removed from library: {removed_track.filename}", duration=2.5)
         self._schedule_config_save()
@@ -2262,195 +2219,39 @@ class MusicPlayer(tk.Tk):
         self._schedule_config_save()
 
     def _swap_tracks(self, index_a: int, index_b: int) -> None:
-        self.tracks[index_a], self.tracks[index_b] = self.tracks[index_b], self.tracks[index_a]
-        if self.current_index == index_a:
-            self.current_index = index_b
-        elif self.current_index == index_b:
-            self.current_index = index_a
+        updated = list(self.tracks)
+        updated[index_a], updated[index_b] = updated[index_b], updated[index_a]
+        self.controller.sync_queue(updated)
         if self.preview_index == index_a:
             self.preview_index = index_b
         elif self.preview_index == index_b:
             self.preview_index = index_a
-        self.shuffle_order = None
-
-    def _play_track(self, fade_ms: int = 250, start_at: float = 0.0) -> None:
-        track = self._current_track()
-        if not track:
-            return
-        self._stop_music_safely(mark_user_stopped=False)
-        try:
-            pygame.mixer.music.load(track.path.as_posix())
-            pygame.mixer.music.play(fade_ms=fade_ms, start=start_at)
-        except TypeError:
-            pygame.mixer.music.play(fade_ms=fade_ms)
-            if start_at:
-                try:
-                    pygame.mixer.music.set_pos(start_at)
-                except pygame.error:
-                    pass
-        except Exception as err:
-            messagebox.showerror("Playback Error", f"Unable to play {track.filename}\n{err}")
-            return
-
-        self.user_stopped = False
-        self.is_paused = False
-        self.preview_index = None
-        self.seek_offset_secs = start_at
-        self._set_progress_range(track.duration)
-        self.progress.set(start_at)
-        self.elapsed_label.config(text=self._format_time(start_at))
-        self.remaining_label.config(text=f"-{self._format_time(max(track.duration - start_at, 0))}" if track.duration else "-??:??")
-        self._update_now_playing_panel(track)
-        self._highlight_current()
-        self._add_recent_track(track.path)
-        self.title(f"▶ {track.filename}")
-        self._update_status_bar()
-        self._schedule_config_save()
 
     def _play_selected(self) -> None:
         idx = self._selected_track_index()
-        if idx is None:
-            return
-        self.current_index = idx
-        self._play_track()
+        if idx is not None:
+            self.controller.play(idx)
 
     def _toggle_playback(self) -> None:
-        if self.is_paused:
-            pygame.mixer.music.unpause()
-            self.is_paused = False
-            current_track = self._current_track()
-            self.title(f"▶ {current_track.filename}" if current_track else "Offline Music Player")
-            self._update_panel_heading(preview=False)
-            self._update_status_bar()
-            return
-        if pygame.mixer.music.get_busy():
-            pygame.mixer.music.pause()
-            self.is_paused = True
-            current_track = self._current_track()
-            self.title(f"⏸ {current_track.filename}" if current_track else "Offline Music Player")
-            self._update_panel_heading(preview=False)
-            self._update_status_bar()
-            return
-        if self.preview_index is not None and 0 <= self.preview_index < len(self.tracks):
-            self.current_index = self.preview_index
-        elif self.current_index == -1 and self.tracks:
-            self.current_index = 0
-        self._play_track()
+        if self.controller.snapshot().status == "stopped" and self.preview_index is not None:
+            self.controller.play(self.preview_index)
+        else:
+            self.controller.toggle_pause()
 
     def _stop_playback(self) -> None:
-        self._stop_music_safely(mark_user_stopped=True)
-        self.is_paused = False
-        self.seek_offset_secs = 0.0
-        self._reset_time_display()
-        self.title(f"Offline Music Player v{APP_VERSION}")
-        current = self._current_track()
-        self.preview_index = self.current_index if current else None
-        self._update_now_playing_panel(current, preview=bool(current))
-        self._update_status_bar()
+        self.controller.stop()
 
     def _next_track(self) -> None:
-        next_index = self._calculate_next_index(allow_wrap=True)
-        if next_index is None:
-            return
-        self.current_index = next_index
-        self._play_track()
+        self.controller.next()
 
     def _prev_track(self) -> None:
-        prev_index = self._calculate_previous_index(allow_wrap=True)
-        if prev_index is None:
-            return
-        self.current_index = prev_index
-        self._play_track()
+        self.controller.previous()
 
     def _toggle_shuffle(self) -> None:
-        self.shuffle_enabled = not self.shuffle_enabled
-        self.shuffle_button.config(text=f"Shuffle: {'On' if self.shuffle_enabled else 'Off'}")
-        self._reset_shuffle_order()
-        self._update_status_bar()
-        self._schedule_config_save()
+        self.controller.set_shuffle(not self.shuffle_enabled)
 
     def _cycle_repeat(self) -> None:
-        self.repeat_mode = RepeatMode.next_mode(self.repeat_mode)
-        self.repeat_button.config(text=RepeatMode.label(self.repeat_mode))
-        self._update_status_bar()
-        self._schedule_config_save()
-
-    def _reset_shuffle_order(self, keep_current_first: bool = True) -> None:
-        if not self.shuffle_enabled or not self.tracks:
-            self.shuffle_order = None
-            return
-        order = list(range(len(self.tracks)))
-        random.shuffle(order)
-        if keep_current_first and 0 <= self.current_index < len(self.tracks):
-            if self.current_index in order:
-                order.remove(self.current_index)
-            order.insert(0, self.current_index)
-        elif len(order) > 1 and order[0] == self.current_index:
-            order.append(order.pop(0))
-        self.shuffle_order = order
-
-    def _ensure_valid_shuffle_order(self) -> None:
-        valid_set = set(range(len(self.tracks)))
-        if (
-            self.shuffle_order is None
-            or len(self.shuffle_order) != len(self.tracks)
-            or set(self.shuffle_order) != valid_set
-            or self.current_index not in self.shuffle_order
-        ):
-            self._reset_shuffle_order()
-
-    def _calculate_next_index(self, allow_wrap: bool) -> Optional[int]:
-        if not self.tracks:
-            return None
-        if self.current_index == -1:
-            return 0
-        if self.shuffle_enabled and len(self.tracks) > 1:
-            self._ensure_valid_shuffle_order()
-            if not self.shuffle_order:
-                return None
-            pos = self.shuffle_order.index(self.current_index)
-            if pos + 1 < len(self.shuffle_order):
-                return self.shuffle_order[pos + 1]
-            if allow_wrap:
-                self._reset_shuffle_order(keep_current_first=False)
-                return self.shuffle_order[0] if self.shuffle_order else None
-            return None
-        next_index = self.current_index + 1
-        if next_index < len(self.tracks):
-            return next_index
-        return 0 if allow_wrap else None
-
-    def _calculate_previous_index(self, allow_wrap: bool) -> Optional[int]:
-        if not self.tracks:
-            return None
-        if self.current_index == -1:
-            return 0
-        if self.shuffle_enabled and len(self.tracks) > 1:
-            self._ensure_valid_shuffle_order()
-            if not self.shuffle_order:
-                return None
-            pos = self.shuffle_order.index(self.current_index)
-            if pos > 0:
-                return self.shuffle_order[pos - 1]
-            return self.shuffle_order[-1] if allow_wrap else None
-        previous_index = self.current_index - 1
-        if previous_index >= 0:
-            return previous_index
-        return len(self.tracks) - 1 if allow_wrap else None
-
-    def _on_track_end(self) -> None:
-        if self.user_stopped:
-            self.user_stopped = False
-            return
-        if self.repeat_mode == RepeatMode.ONE:
-            self._play_track(fade_ms=0)
-            return
-        next_index = self._calculate_next_index(allow_wrap=self.repeat_mode == RepeatMode.ALL)
-        if next_index is None:
-            self._stop_playback()
-            return
-        self.current_index = next_index
-        self._play_track(fade_ms=0)
+        self.controller.set_repeat(RepeatMode.next_mode(self.repeat_mode))
 
     # -----------------------------------------------
     # Seeking, volume, and progress
@@ -2462,65 +2263,37 @@ class MusicPlayer(tk.Tk):
         if not self.is_seeking:
             return
         secs = float(value)
-        track = self._current_track()
-        total = track.duration if track else 0
+        total = self.controller.snapshot().duration_s
         self.elapsed_label.config(text=self._format_time(secs))
         self.remaining_label.config(text=f"-{self._format_time(max(total - secs, 0))}" if total else "-??:??")
 
     def _seek_track(self, _event: tk.Event) -> None:
         self.is_seeking = False
-        track = self._current_track()
-        if not track:
-            return
         target = float(self.progress.get())
-        if track.duration:
-            target = max(0.0, min(target, float(track.duration)))
-        was_paused = self.is_paused
-        try:
-            self._stop_music_safely(mark_user_stopped=False)
-            pygame.mixer.music.play(start=target)
-            self.seek_offset_secs = target
-            self.user_stopped = False
-            if was_paused:
-                pygame.mixer.music.pause()
-                self.is_paused = True
-        except Exception:
-            try:
-                pygame.mixer.music.set_pos(target)
-                self.seek_offset_secs = target
-            except pygame.error:
-                pass
+        if not self.controller.seek(target):
+            # Failure presentation comes only from subscribe_failures.
+            self._on_playback_position(PositionUpdate(
+                self.controller.snapshot().track_generation,
+                self.controller.snapshot().position_s,
+                self.controller.snapshot().duration_s,
+            ))
 
     def _set_volume_from_slider(self, value: str) -> None:
+        if getattr(self, "_syncing_volume", False):
+            return
         try:
             volume = max(0.0, min(1.0, float(value)))
         except ValueError:
             volume = 0.7
-        pygame.mixer.music.set_volume(volume)
-        if hasattr(self, "volume_label"):
-            self.volume_label.config(text=f"{round(volume * 100)}%")
-        if volume > 0:
-            self.muted_volume_backup = volume
-        if hasattr(self, "mute_button"):
-            self.mute_button.config(text="Unmute" if volume <= 0 else "Mute")
-        self._update_status_bar()
+        self.controller.set_volume(volume)
         if hasattr(self, "config_save_job"):
             self._schedule_config_save(delay_ms=1000)
 
     def _adjust_volume(self, delta: float) -> None:
-        volume = max(0.0, min(1.0, float(self.volume_var.get()) + delta))
-        self.volume_var.set(volume)
-        self._set_volume_from_slider(str(volume))
+        self.controller.adjust_volume(delta)
 
     def _toggle_mute(self) -> None:
-        current = float(self.volume_var.get())
-        if current > 0:
-            self.muted_volume_backup = current
-            self.volume_var.set(0.0)
-        else:
-            self.volume_var.set(self.muted_volume_backup or 0.7)
-        self._set_volume_from_slider(str(self.volume_var.get()))
-        self._schedule_config_save()
+        self.controller.toggle_mute()
 
     def _set_progress_range(self, duration: int) -> None:
         self.progress.configure(to=max(duration, 1))
@@ -2531,22 +2304,55 @@ class MusicPlayer(tk.Tk):
         self.elapsed_label.config(text="00:00")
         self.remaining_label.config(text="-00:00")
 
-    def _update_progress(self) -> None:
-        if self.is_seeking or self.is_paused or not pygame.mixer.music.get_busy():
+    def _on_playback_state(self, state: PlaybackSnapshot) -> None:
+        if self.shutting_down:
             return
-        track = self._current_track()
-        if not track:
-            return
-        pos_ms = pygame.mixer.music.get_pos()
-        if pos_ms < 0:
-            return
-        elapsed = self.seek_offset_secs + (pos_ms / 1000.0)
-        if track.duration:
-            elapsed = min(elapsed, float(track.duration))
-        self.progress.set(elapsed)
-        self.elapsed_label.config(text=self._format_time(elapsed))
-        self.remaining_label.config(text=f"-{self._format_time(max(track.duration - elapsed, 0))}" if track.duration else "-??:??")
+        changed_track = state.track_generation != self._last_playback_generation
+        changed_queue = state.queue_revision != self._last_queue_revision
+        if changed_track or changed_queue:
+            self._last_playback_generation = state.track_generation
+            self._last_queue_revision = state.queue_revision
+            if state.track is not None:
+                self.preview_index = None
+                self._update_now_playing_panel(self._current_track())
+                if changed_track:
+                    self._add_recent_track(state.track.path)
+            elif changed_track or self.preview_index is None:
+                self.preview_index = state.current_index if state.current_index >= 0 else None
+                self._update_now_playing_panel(self._current_track(), preview=bool(self._current_track()))
+            self._highlight_current()
+        self._update_panel_heading(preview=state.status == "stopped" or (self.preview_index is not None and self.preview_index != state.current_index))
+        self.shuffle_button.config(text=f"Shuffle: {'On' if state.shuffle_enabled else 'Off'}")
+        self.repeat_button.config(text=RepeatMode.label(state.repeat_mode))
+        self._syncing_volume = True
+        try:
+            self.volume_var.set(state.volume)
+        finally:
+            self._syncing_volume = False
+        self.volume_label.config(text=f"{round(state.volume * 100)}%")
+        self.mute_button.config(text="Unmute" if state.volume <= 0 else "Mute")
+        if state.track:
+            self.title(f"{'▶' if state.status == 'playing' else '⏸'} {state.track.filename}")
+        else:
+            self.title(f"Offline Music Player v{APP_VERSION}")
+        self._update_status_bar()
+        self._schedule_config_save()
 
+    def _on_playback_position(self, update: PositionUpdate) -> None:
+        if self.shutting_down or self.is_seeking:
+            return
+        if update.track_generation != self.controller.snapshot().track_generation:
+            return
+        self._set_progress_range(int(update.duration_s)) if update.duration_s else self.progress.configure(to=100)
+        self.progress.set(update.position_s)
+        self.elapsed_label.config(text=self._format_time(update.position_s))
+        self.remaining_label.config(
+            text=f"-{self._format_time(max(update.duration_s - update.position_s, 0))}" if update.duration_s else "-??:??"
+        )
+
+    def _on_playback_failure(self, failure: CommandFailure) -> None:
+        if not self.shutting_down:
+            messagebox.showerror("Playback Error", failure.message, parent=self)
     # -----------------------------------------------
     # Metadata and album art
     # -----------------------------------------------
@@ -2572,7 +2378,7 @@ class MusicPlayer(tk.Tk):
         self._update_favorite_button()
 
     def _update_panel_heading(self, preview: bool = False) -> None:
-        if preview or (not pygame.mixer.music.get_busy() and not self.is_paused):
+        if preview or self.controller.snapshot().status == "stopped":
             self.now_heading_var.set("Selected Track:")
         elif self.is_paused:
             self.now_heading_var.set("Paused:")
@@ -2774,12 +2580,11 @@ class MusicPlayer(tk.Tk):
         idx = self._index_for_path(path)
         if idx == -1:
             track = self._make_track_info(path)
-            self.tracks.append(track)
+            self.controller.sync_queue([*self.tracks, track])
             idx = len(self.tracks) - 1
             self._refresh_playlist()
-        self.current_index = idx
         self.preview_index = None
-        self._play_track()
+        self.controller.play(idx)
         self._schedule_config_save()
 
     def _clear_recent_tracks(self) -> None:
@@ -2843,11 +2648,7 @@ class MusicPlayer(tk.Tk):
                 break
             self._apply_album_art_result(request_id, rendered)
 
-        for event in pygame.event.get():
-            if event.type == self.PYGAME_END_EVENT:
-                self._on_track_end()
-
-        self._update_progress()
+        self.controller.poll()
         if not self.shutting_down:
             self.poll_job = self.after(self.POLL_INTERVAL_MS, self._poll_pygame)
 
@@ -2863,7 +2664,7 @@ class MusicPlayer(tk.Tk):
         shown_tracks = len(self.filtered_indices) if hasattr(self, "filtered_indices") else total_tracks
         total_duration = sum(track.duration for track in self.tracks)
         volume = round(float(self.volume_var.get()) * 100) if hasattr(self, "volume_var") else 70
-        state = "Paused" if self.is_paused else "Playing" if pygame.mixer.music.get_busy() else "Stopped"
+        state = self.controller.snapshot().status.capitalize()
         details = (
             f"{shown_tracks}/{total_tracks} tracks | "
             f"Total {self._format_long_time(total_duration)} | "
@@ -2998,16 +2799,6 @@ class MusicPlayer(tk.Tk):
             self.playlist_epoch += 1
         return self.playlist_epoch
 
-    def _stop_music_safely(self, mark_user_stopped: bool) -> None:
-        if mark_user_stopped:
-            self.user_stopped = True
-        try:
-            pygame.mixer.music.set_endevent(0)
-            pygame.mixer.music.stop()
-            pygame.event.clear(self.PYGAME_END_EVENT)
-        finally:
-            pygame.mixer.music.set_endevent(self.PYGAME_END_EVENT)
-
     def _favorites_filter_changed(self) -> None:
         self._refresh_playlist()
         self._schedule_config_save()
@@ -3075,8 +2866,10 @@ class MusicPlayer(tk.Tk):
         self._save_config()
         self.scan_job_queue.put(None)
         logging.info("Shutting down player.")
-        self._stop_music_safely(mark_user_stopped=True)
-        pygame.mixer.quit()
+        self._state_unsubscribe()
+        self._position_unsubscribe()
+        self._failure_unsubscribe()
+        self.controller.close()
         self.destroy()
 
 if __name__ == "__main__":

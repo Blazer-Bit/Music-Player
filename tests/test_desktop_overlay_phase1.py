@@ -71,6 +71,51 @@ class DesktopOverlayTests(unittest.TestCase):
         config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertFalse(config["overlay_visible"])
 
+    def test_drag_moves_the_whole_unlocked_overlay(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.update()
+        original = (overlay.winfo_x(), overlay.winfo_y())
+
+        overlay.container.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        self.app.update()
+        overlay.container.event_generate("<B1-Motion>", x=0, y=0, rootx=40, rooty=70)
+        self.app.update()
+        overlay.container.event_generate("<ButtonRelease-1>", x=0, y=0, rootx=40, rooty=70)
+        self.app.update()
+
+        self.assertEqual((overlay.winfo_x(), overlay.winfo_y()), (original[0] - 60, original[1] - 30))
+
+    def test_lock_prevents_whole_widget_drag(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.update()
+        overlay.set_locked(True)
+        original = (overlay.winfo_x(), overlay.winfo_y())
+
+        overlay.container.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        overlay.container.event_generate("<B1-Motion>", x=90, y=50, rootx=180, rooty=140)
+        overlay.container.event_generate("<ButtonRelease-1>", x=90, y=50, rootx=180, rooty=140)
+        self.app.update()
+
+        self.assertEqual((overlay.winfo_x(), overlay.winfo_y()), original)
+
+    def test_overlay_layout_preferences_are_persisted(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        overlay.set_scale(1.25)
+        overlay.set_topmost(False)
+        overlay.set_locked(True)
+        self.app._save_config()
+
+        config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
+        layout = config["overlay_layout"]
+        self.assertEqual(layout["version"], 1)
+        self.assertEqual(layout["scale"], 1.25)
+        self.assertFalse(layout["topmost"])
+        self.assertTrue(layout["locked"])
+        self.assertEqual(overlay.winfo_width(), 415)
+
     def test_overlay_shows_only_active_track_and_follows_pause_and_skip(self):
         self.app._set_overlay_visible(True)
         self.app.controller.replace_queue([

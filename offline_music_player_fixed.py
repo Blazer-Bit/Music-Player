@@ -23,6 +23,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from desktop_overlay import DesktopOverlay
+from overlay_placement import enable_per_monitor_dpi_awareness
 from overlay_resources import ArtworkService
 from playback_controller import (
     CommandFailure,
@@ -42,6 +43,8 @@ except ImportError:
 CONFIG_PATH = Path.home() / ".offline_music_player_v2_3.json"
 LEGACY_CONFIG_PATH = Path.home() / ".offline_music_player.json"
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+
+enable_per_monitor_dpi_awareness()
 SUPPORTED_EXTS: Final[set[str]] = {".mp3", ".wav", ".ogg", ".flac", ".m4a"}
 IMPORT_TEMP_EXTS: Final[set[str]] = {".part", ".ytdl", ".webm", ".m4a", ".opus", ".tmp", ".temp"}
 IMPORT_DIR: Final[Path] = Path.home() / "Music" / "spotDL"
@@ -128,6 +131,7 @@ class MusicPlayer(tk.Tk):
                 "repeat_mode": self.controller.snapshot().repeat_mode,
                 "show_favorites_only": bool(self.show_favorites_only_var.get()) if hasattr(self, "show_favorites_only_var") else False,
                 "overlay_visible": bool(self.overlay_visible_var.get()) if hasattr(self, "overlay_visible_var") else False,
+                "overlay_layout": self._overlay_layout,
             }
 
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +219,8 @@ class MusicPlayer(tk.Tk):
 
         self.artwork = ArtworkService()
         self.overlay: Optional[DesktopOverlay] = None
+        raw_overlay_layout = self.config_data.get("overlay_layout", {})
+        self._overlay_layout: dict[str, object] = dict(raw_overlay_layout) if isinstance(raw_overlay_layout, dict) else {}
         self._main_art_request: int | None = None
         self.album_art_request_id = 0
 
@@ -384,10 +390,16 @@ class MusicPlayer(tk.Tk):
                 self.overlay = DesktopOverlay(
                     self, self.controller, self.artwork,
                     on_hide=lambda: self._set_overlay_visible(False),
+                    initial_layout=self._overlay_layout,
+                    on_layout_changed=self._overlay_layout_changed,
                 )
             self.overlay.show()
         elif self.overlay is not None:
             self.overlay.hide()
+        self._schedule_config_save()
+
+    def _overlay_layout_changed(self, layout: dict[str, object]) -> None:
+        self._overlay_layout = dict(layout)
         self._schedule_config_save()
 
     def _build_main_frames(self) -> None:

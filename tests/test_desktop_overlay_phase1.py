@@ -1,0 +1,126 @@
+import ctypes
+import io
+import json
+import gc
+import os
+import sys
+import tempfile
+import time
+import unittest
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+import offline_music_player_fixed as player_module
+from overlay_resources import ArtworkService
+from playback_controller import TrackInfo
+
+
+@unittest.skipUnless(sys.platform == "win32", "Phase 1 window checks use Windows Tk")
+class DesktopOverlayTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        config = Path(self.temp.name) / "config.json"
+        self.environment = patch.dict(os.environ, {"SDL_AUDIODRIVER": "dummy"})
+        self.config = patch.object(player_module, "CONFIG_PATH", config)
+        self.legacy = patch.object(player_module, "LEGACY_CONFIG_PATH", Path(self.temp.name) / "legacy.json")
+        for item in (self.environment, self.config, self.legacy):
+            item.start()
+            self.addCleanup(item.stop)
+        self.app = player_module.MusicPlayer()
+        self.addCleanup(self._close_app)
+        self.audio_paths = []
+        for name in ("a", "b"):
+            path = Path(self.temp.name) / f"{name}.wav"
+            with wave.open(str(path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(8000)
+                audio.writeframes(b"\x00\x00" * 16000)
+            self.audio_paths.append(path)
+
+    def _close_app(self):
+        app = self.app
+        app._on_close()
+        self.app = None
+        del app
+        gc.collect()
+
+    def test_show_hide_reuses_one_overlay_window(self):
+        self.app._set_overlay_visible(True)
+        first = self.app.overlay
+        self.app.update()
+        self.assertEqual(first.state(), "normal")
+        self.app._set_overlay_visible(False)
+        self.assertEqual(first.state(), "withdrawn")
+        self.app._set_overlay_visible(True)
+        self.app.update()
+        self.assertIs(self.app.overlay, first)
+        self.assertEqual(first.state(), "normal")
+
+    def test_overlay_visibility_is_saved_in_config(self):
+        self.app._set_overlay_visible(True)
+        self.app._save_config()
+        config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertTrue(config["overlay_visible"])
+        self.app._set_overlay_visible(False)
+        self.app._save_config()
+        config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertFalse(config["overlay_visible"])
+
+    def test_overlay_shows_only_active_track_and_follows_pause_and_skip(self):
+        self.app._set_overlay_visible(True)
+        self.app.controller.replace_queue([
+            TrackInfo(self.audio_paths[0], 2, "First", "Artist A"),
+            TrackInfo(self.audio_paths[1], 2, "Second", "Artist B"),
+        ])
+        self.app.update()
+        self.assertEqual(self.app.overlay.title_var.get(), "Nothing playing")
+        self.app.controller.play(0)
+        self.app.update()
+        self.assertEqual((self.app.overlay.title_var.get(), self.app.overlay.artist_var.get()), ("First", "Artist A"))
+        self.app.controller.toggle_pause()
+        self.app.update()
+        self.assertEqual(self.app.overlay.title_var.get(), "First")
+        self.app.controller.next()
+        self.app.update()
+        self.assertEqual((self.app.overlay.title_var.get(), self.app.overlay.artist_var.get()), ("Second", "Artist B"))
+        self.app.controller.stop()
+        self.app.update()
+        self.assertEqual(self.app.overlay.title_var.get(), "Nothing playing")
+
+    def test_overlay_stays_visible_when_root_is_minimized(self):
+        self.app._set_overlay_visible(True)
+        self.app.update()
+        self.app.iconify()
+        self.app.update()
+        self.assertEqual(self.app.state(), "iconic")
+        self.assertEqual(self.app.overlay.state(), "normal")
+        native_handle = ctypes.windll.user32.GetAncestor(self.app.overlay.winfo_id(), 2)
+        self.assertTrue(ctypes.windll.user32.IsWindowVisible(native_handle))
+        self.assertFalse(ctypes.windll.user32.IsIconic(native_handle))
+        self.app.deiconify()
+
+    def test_main_and_overlay_receive_shared_prepared_art(self):
+        output = io.BytesIO()
+        Image.new("RGB", (400, 200), "red").save(output, "PNG")
+        prepared_source = output.getvalue()
+        self.app.artwork.close()
+        self.app.artwork = ArtworkService(extract=lambda path: prepared_source)
+        self.app._set_overlay_visible(True)
+        self.app.controller.replace_queue([TrackInfo(self.audio_paths[0], 2, "First", "Artist A")])
+        self.assertTrue(self.app.controller.play(0))
+        deadline = time.monotonic() + 3
+        while (self.app.album_art is None or self.app.overlay._photo is None) and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertIsNotNone(self.app.album_art)
+        self.assertIsNotNone(self.app.overlay._photo)
+        self.assertIsNot(self.app.album_art, self.app.overlay._photo)
+
+
+if __name__ == "__main__":
+    unittest.main()

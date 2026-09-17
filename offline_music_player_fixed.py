@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import codecs
 import difflib
-import io
 import json
 import logging
 import os
@@ -23,6 +22,8 @@ from urllib.parse import parse_qs, urlparse
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from desktop_overlay import DesktopOverlay
+from overlay_resources import ArtworkService
 from playback_controller import (
     CommandFailure,
     PlaybackController,
@@ -37,12 +38,6 @@ try:
     from mutagen._file import File as MutagenFile  # type: ignore
 except ImportError:
     MutagenFile = None  # type: ignore
-
-try:
-    from PIL import Image, ImageTk
-except ImportError:
-    Image = ImageTk = None  # type: ignore
-
 
 CONFIG_PATH = Path.home() / ".offline_music_player_v2_3.json"
 LEGACY_CONFIG_PATH = Path.home() / ".offline_music_player.json"
@@ -86,6 +81,8 @@ class MusicPlayer(tk.Tk):
         self._position_unsubscribe = self.controller.subscribe_position(self._on_playback_position)
         self._failure_unsubscribe = self.controller.subscribe_failures(self._on_playback_failure)
         self._bind_shortcuts()
+        if bool(self.config_data.get("overlay_visible", False)):
+            self._set_overlay_visible(True)
         self.poll_job: Optional[str] = self.after(self.POLL_INTERVAL_MS, self._poll_pygame)
         self.restore_job: Optional[str] = self.after(250, self._restore_last_playlist_if_available)
 
@@ -130,6 +127,7 @@ class MusicPlayer(tk.Tk):
                 "shuffle_enabled": self.controller.snapshot().shuffle_enabled,
                 "repeat_mode": self.controller.snapshot().repeat_mode,
                 "show_favorites_only": bool(self.show_favorites_only_var.get()) if hasattr(self, "show_favorites_only_var") else False,
+                "overlay_visible": bool(self.overlay_visible_var.get()) if hasattr(self, "overlay_visible_var") else False,
             }
 
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -215,7 +213,9 @@ class MusicPlayer(tk.Tk):
         self.playlist_epoch = 0
         self.startup_restore_allowed = True
 
-        self.album_art_queue: queue.Queue[tuple[int, Optional[bytes]]] = queue.Queue()
+        self.artwork = ArtworkService()
+        self.overlay: Optional[DesktopOverlay] = None
+        self._main_art_request: int | None = None
         self.album_art_request_id = 0
 
         self.preview_index: Optional[int] = None
@@ -290,6 +290,7 @@ class MusicPlayer(tk.Tk):
 
         self.volume_var = tk.DoubleVar(value=self._initial_volume())
         self.show_favorites_only_var = tk.BooleanVar(value=bool(self.config_data.get("show_favorites_only", False)))
+        self.overlay_visible_var = tk.BooleanVar(value=False)
 
         self._build_menu()
         self._build_main_frames()
@@ -346,6 +347,11 @@ class MusicPlayer(tk.Tk):
         )
         view_menu.add_command(label="Focus Search", command=self._focus_search, accelerator="Ctrl+F")
         view_menu.add_command(label="Clear Search", command=self._clear_search, accelerator="Esc")
+        view_menu.add_separator()
+        view_menu.add_checkbutton(
+            label="Show Desktop Overlay", variable=self.overlay_visible_var,
+            command=lambda: self._set_overlay_visible(bool(self.overlay_visible_var.get())),
+        )
         menubar.add_cascade(label="View", menu=view_menu)
 
         self.recent_menu = self._dark_menu(menubar)
@@ -368,6 +374,21 @@ class MusicPlayer(tk.Tk):
             activebackground="#555555",
             activeforeground="#ffffff",
         )
+
+    def _set_overlay_visible(self, visible: bool) -> None:
+        if self.shutting_down:
+            return
+        self.overlay_visible_var.set(visible)
+        if visible:
+            if self.overlay is None:
+                self.overlay = DesktopOverlay(
+                    self, self.controller, self.artwork,
+                    on_hide=lambda: self._set_overlay_visible(False),
+                )
+            self.overlay.show()
+        elif self.overlay is not None:
+            self.overlay.hide()
+        self._schedule_config_save()
 
     def _build_main_frames(self) -> None:
         self.columnconfigure(0, weight=1)
@@ -2365,6 +2386,8 @@ class MusicPlayer(tk.Tk):
             self.now_duration_var.set("—")
             self.now_path_var.set("—")
             self.album_art_request_id += 1
+            self.artwork.cancel(self._main_art_request)
+            self._main_art_request = None
             self.art_label.config(image="", text="No album art")
             self.album_art = None
             self._update_favorite_button()
@@ -2374,7 +2397,7 @@ class MusicPlayer(tk.Tk):
         self.now_album_var.set(track.album or "Unknown album")
         self.now_duration_var.set(self._format_long_time(track.duration) if track.duration else "Unknown")
         self.now_path_var.set(track.filename)
-        self._display_album_art(track.path)
+        self._display_album_art(track)
         self._update_favorite_button()
 
     def _update_panel_heading(self, preview: bool = False) -> None:
@@ -2385,125 +2408,33 @@ class MusicPlayer(tk.Tk):
         else:
             self.now_heading_var.set("Now Playing:")
 
-    def _display_album_art(self, path: Path) -> None:
+    def _display_album_art(self, track: TrackInfo) -> None:
         self.album_art_request_id += 1
         request_id = self.album_art_request_id
-
-        # Store the optional imports in local variables and narrow them explicitly.
-        # This keeps Pylance from treating them as possibly None inside the worker.
-        mutagen_file = MutagenFile
-        image_module = Image
-        image_tk_module = ImageTk
-        if mutagen_file is None or image_module is None or image_tk_module is None:
-            self.art_label.config(image="", text="No album art")
-            self.album_art = None
-            return
-
+        self.artwork.cancel(self._main_art_request)
+        self._main_art_request = None
         self.art_label.config(image="", text="Loading album art...")
         self.album_art = None
-
-        def worker() -> None:
-            rendered: Optional[bytes] = None
-            try:
-                meta = mutagen_file(path)
-                image_data = self._extract_album_art_data(meta)
-                if image_data:
-                    image = image_module.open(io.BytesIO(image_data))
-                    image.load()
-                    resample_filter = self._image_resample_filter()
-                    if resample_filter is None:
-                        image.thumbnail((ALBUM_ART_SIZE, ALBUM_ART_SIZE))
-                    else:
-                        image.thumbnail((ALBUM_ART_SIZE, ALBUM_ART_SIZE), resample_filter)  # pyright: ignore[reportArgumentType]
-                    output = io.BytesIO()
-                    image.convert("RGBA").save(output, format="PNG")
-                    rendered = output.getvalue()
-            except Exception as err:
-                logging.debug("Could not prepare album art for %s: %s", path, err)
-            self.album_art_queue.put((request_id, rendered))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._main_art_request = self.artwork.request(
+            track.path, track.file_size, track.mtime_ns, ALBUM_ART_SIZE,
+            lambda rendered: self._apply_album_art_result(request_id, rendered),
+        )
 
     def _apply_album_art_result(self, request_id: int, rendered: Optional[bytes]) -> None:
-        if request_id != self.album_art_request_id:
+        if self.shutting_down or request_id != self.album_art_request_id:
             return
-
-        image_module = Image
-        image_tk_module = ImageTk
-        if not rendered or image_module is None or image_tk_module is None:
+        self._main_art_request = None
+        if not rendered:
             self.art_label.config(image="", text="No album art")
             self.album_art = None
             return
-
         try:
-            image = image_module.open(io.BytesIO(rendered))
-            self.album_art = image_tk_module.PhotoImage(image)
+            self.album_art = tk.PhotoImage(data=base64.b64encode(rendered).decode("ascii"))
             self.art_label.config(image=self.album_art, text="")
-        except Exception as err:
+        except tk.TclError as err:
             logging.debug("Could not display prepared album art: %s", err)
             self.art_label.config(image="", text="No album art")
             self.album_art = None
-
-    def _extract_album_art_data(self, meta) -> Optional[bytes]:
-        if not meta:
-            return None
-        pictures = getattr(meta, "pictures", None)
-        if pictures:
-            return pictures[0].data
-        tags = getattr(meta, "tags", None)
-        if not tags:
-            return None
-        try:
-            for value in tags.values():
-                if getattr(value, "FrameID", None) == "APIC" and hasattr(value, "data"):
-                    return value.data
-        except Exception:
-            pass
-        try:
-            apic = tags.get("APIC:")
-            if apic and hasattr(apic, "data"):
-                return apic.data
-        except Exception:
-            pass
-
-        # Vorbis/OGG and FLAC-in-Vorbis-comment artwork.
-        for key in ("metadata_block_picture", "METADATA_BLOCK_PICTURE"):
-            try:
-                raw_values = tags.get(key)
-                values = raw_values if isinstance(raw_values, (list, tuple)) else [raw_values]
-                for encoded in values:
-                    if not encoded:
-                        continue
-                    from mutagen.flac import Picture  # type: ignore
-                    picture = Picture(base64.b64decode(str(encoded)))
-                    if picture.data:
-                        return picture.data
-            except Exception:
-                pass
-        for key in ("coverart", "COVERART"):
-            try:
-                raw_values = tags.get(key)
-                values = raw_values if isinstance(raw_values, (list, tuple)) else [raw_values]
-                for encoded in values:
-                    if encoded:
-                        decoded = base64.b64decode(str(encoded))
-                        if decoded:
-                            return decoded
-            except Exception:
-                pass
-        return None
-
-    def _image_resample_filter(self) -> Any | None:
-        if Image is None:
-            return None
-        resampling = getattr(Image, "Resampling", None)
-        if resampling is not None and hasattr(resampling, "LANCZOS"):
-            return resampling.LANCZOS
-        legacy_lanczos = getattr(Image, "LANCZOS", None)
-        if legacy_lanczos is not None:
-            return legacy_lanczos
-        return getattr(Image, "ANTIALIAS", None)
-
     # -----------------------------------------------
     # Favorites, recent tracks, and context actions
     # -----------------------------------------------
@@ -2641,12 +2572,7 @@ class MusicPlayer(tk.Tk):
                 break
             self._apply_scan_result(epoch, mode, tracks)
 
-        while True:
-            try:
-                request_id, rendered = self.album_art_queue.get_nowait()
-            except queue.Empty:
-                break
-            self._apply_album_art_result(request_id, rendered)
+        self.artwork.drain()
 
         self.controller.poll()
         if not self.shutting_down:
@@ -2866,6 +2792,11 @@ class MusicPlayer(tk.Tk):
         self._save_config()
         self.scan_job_queue.put(None)
         logging.info("Shutting down player.")
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay = None
+        self.artwork.cancel(self._main_art_request)
+        self.artwork.close()
         self._state_unsubscribe()
         self._position_unsubscribe()
         self._failure_unsubscribe()

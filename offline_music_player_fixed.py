@@ -26,6 +26,7 @@ from desktop_overlay import DesktopOverlay
 from overlay_placement import enable_per_monitor_dpi_awareness
 from overlay_resources import ArtworkService
 from waveform_service import WaveformService
+from lyrics_service import LyricsService
 from playback_controller import (
     CommandFailure,
     PlaybackController,
@@ -220,6 +221,7 @@ class MusicPlayer(tk.Tk):
 
         self.artwork = ArtworkService()
         self.waveforms = WaveformService()
+        self.lyrics = LyricsService()
         self.overlay: Optional[DesktopOverlay] = None
         raw_overlay_layout = self.config_data.get("overlay_layout", {})
         self._overlay_layout: dict[str, object] = dict(raw_overlay_layout) if isinstance(raw_overlay_layout, dict) else {}
@@ -2588,6 +2590,7 @@ class MusicPlayer(tk.Tk):
 
         self.artwork.drain()
         self.waveforms.drain()
+        self.lyrics.drain()
 
         self.controller.poll()
         if not self.shutting_down:
@@ -2813,6 +2816,7 @@ class MusicPlayer(tk.Tk):
         self.artwork.cancel(self._main_art_request)
         self.artwork.close()
         self.waveforms.close()
+        self.lyrics.close()
         self._state_unsubscribe()
         self._position_unsubscribe()
         self._failure_unsubscribe()

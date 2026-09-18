@@ -16,6 +16,8 @@ from PIL import Image
 import offline_music_player_fixed as player_module
 from overlay_resources import ArtworkService
 from playback_controller import TrackInfo
+from playback_controller import PositionUpdate
+from waveform_service import WaveformService
 
 
 @unittest.skipUnless(sys.platform == "win32", "Phase 1 window checks use Windows Tk")
@@ -161,6 +163,63 @@ class DesktopOverlayTests(unittest.TestCase):
         config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertAlmostEqual(float(overlay.attributes("-alpha")), 0.8, places=2)
         self.assertEqual(config["overlay_layout"]["opacity"], 0.8)
+
+    def test_waveform_module_can_be_toggled_and_remembers_visibility(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        original_height = overlay.winfo_height()
+
+        overlay.set_waveform_visible(True)
+        self.app.update()
+        self.assertGreater(overlay.winfo_height(), original_height)
+        self.app._save_config()
+        config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertTrue(config["overlay_layout"]["waveform_visible"])
+
+        overlay.set_waveform_visible(False)
+        self.app.update()
+        self.assertEqual(overlay.winfo_height(), original_height)
+
+    def test_dragging_waveform_moves_the_whole_overlay(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        overlay.set_waveform_visible(True)
+        self.app.update()
+        original = (overlay.winfo_x(), overlay.winfo_y())
+
+        overlay.waveform_canvas.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        self.app.update()
+        overlay.waveform_canvas.event_generate("<B1-Motion>", x=0, y=0, rootx=40, rooty=70)
+        self.app.update()
+        overlay.waveform_canvas.event_generate("<ButtonRelease-1>", x=0, y=0, rootx=40, rooty=70)
+        self.app.update()
+
+        self.assertEqual((overlay.winfo_x(), overlay.winfo_y()), (original[0] - 60, original[1] - 30))
+
+    def test_waveform_follows_active_track_and_position_without_rebuilding_bars(self):
+        self.app.waveforms.close()
+        self.app.waveforms = WaveformService(
+            cache_dir=Path(self.temp.name) / "waveform_cache",
+            decoder=lambda _path, bins: tuple(0.5 for _ in range(bins)),
+        )
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        overlay.set_waveform_visible(True)
+        self.app.controller.replace_queue([TrackInfo(self.audio_paths[0], 2, "First", "Artist A")])
+        self.assertTrue(self.app.controller.play(0))
+        deadline = time.monotonic() + 4
+        while len(overlay.waveform_bars) == 0 and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertTrue(overlay.waveform_bars)
+        bars = tuple(overlay.waveform_bars)
+        overlay._on_position(PositionUpdate(self.app.controller.snapshot().track_generation, 0.0, 2.0))
+        self.assertEqual(overlay.waveform_canvas.itemcget(bars[0], "fill"), "#777777")
+
+        overlay._on_position(PositionUpdate(self.app.controller.snapshot().track_generation, 1.0, 2.0))
+        self.assertEqual(tuple(overlay.waveform_bars), bars)
+        self.assertEqual(overlay.waveform_canvas.itemcget(bars[0], "fill"), "#65c8ff")
+        self.assertEqual(overlay.waveform_canvas.itemcget(bars[-1], "fill"), "#777777")
 
     def test_overlay_shows_only_active_track_and_follows_pause_and_skip(self):
         self.app._set_overlay_visible(True)

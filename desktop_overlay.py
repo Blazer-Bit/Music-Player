@@ -18,7 +18,8 @@ from overlay_placement import (
     save_layout,
 )
 from overlay_resources import ArtworkService
-from playback_controller import PlaybackController, PlaybackSnapshot
+from playback_controller import PlaybackController, PlaybackSnapshot, PositionUpdate
+from waveform_service import WaveformService
 
 
 class DesktopOverlay(tk.Toplevel):
@@ -32,6 +33,7 @@ class DesktopOverlay(tk.Toplevel):
         root: tk.Tk,
         controller: PlaybackController,
         artwork: ArtworkService,
+        waveforms: WaveformService,
         on_hide: Callable[[], None],
         *,
         initial_layout: Mapping[str, object] | None = None,
@@ -45,6 +47,7 @@ class DesktopOverlay(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", on_hide)
         self._controller = controller
         self._artwork = artwork
+        self._waveforms = waveforms
         self._on_layout_changed = on_layout_changed
         self._monitor_provider = monitor_provider
         self._layout = dict(initial_layout or {})
@@ -52,6 +55,12 @@ class DesktopOverlay(tk.Toplevel):
         self._topmost = bool(self._layout.get("topmost", True))
         self._locked = bool(self._layout.get("locked", False))
         self._opacity = self._normalized_opacity(self._layout.get("opacity", 1.0))
+        self._waveform_enabled = bool(self._layout.get("waveform_visible", False))
+        self._waveform_request: int | None = None
+        self._waveform_identity: tuple[object, ...] | None = None
+        self._waveform_peaks: tuple[float, ...] | None = None
+        self.waveform_bars: list[int] = []
+        self._filled_bars = 0
         self._placement_initialized = False
         self._monitor_check_job: str | None = None
         self._drag_origin: tuple[int, int, int, int] | None = None
@@ -67,6 +76,7 @@ class DesktopOverlay(tk.Toplevel):
         self.artist_var = tk.StringVar(value="")
         self.title_label = tk.Label(self.container, textvariable=self.title_var, bg="#2e2e2e", fg="#ffffff", anchor="w")
         self.artist_label = tk.Label(self.container, textvariable=self.artist_var, bg="#2e2e2e", fg="#cfcfcf", anchor="w")
+        self.waveform_canvas = tk.Canvas(self.container, bg="#202020", highlightthickness=0)
         self.controls = tk.Frame(self.container, bg="#2e2e2e")
         button_style = {"width": 2, "takefocus": False, "padx": 1, "pady": 0, "borderwidth": 1}
         self.previous_button = tk.Button(self.controls, text="⏮", command=controller.previous, **button_style)
@@ -83,6 +93,9 @@ class DesktopOverlay(tk.Toplevel):
         for label, scale in (("Small", 0.75), ("Normal", 1.0), ("Large", 1.25), ("Extra Large", 1.5)):
             scale_menu.add_command(label=label, command=lambda value=scale: self.set_scale(value))
         self._layout_menu.add_cascade(label="Scale", menu=scale_menu)
+        self._waveform_var = tk.BooleanVar(value=self._waveform_enabled)
+        self._layout_menu.add_checkbutton(label="Show Waveform", variable=self._waveform_var,
+                                          command=lambda: self.set_waveform_visible(self._waveform_var.get()))
         opacity_menu = tk.Menu(self._layout_menu, tearoff=0, bg="#2e2e2e", fg="#ffffff", activebackground="#555555", activeforeground="#ffffff")
         for label, opacity in (("60%", 0.6), ("80%", 0.8), ("100%", 1.0)):
             opacity_menu.add_command(label=label, command=lambda value=opacity: self.set_opacity(value))
@@ -90,12 +103,12 @@ class DesktopOverlay(tk.Toplevel):
         self._layout_menu.add_separator()
         self._layout_menu.add_command(label="Open Main Player", command=self.open_main_player)
 
-        for widget in (self.container, self.art_label, self.title_label, self.artist_label):
+        for widget in (self.container, self.art_label, self.title_label, self.artist_label, self.waveform_canvas):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._finish_drag)
             widget.bind("<Button-3>", self._show_layout_menu)
-        for widget in (self, self.container, self.art_label, self.title_label, self.artist_label, self.controls,
+        for widget in (self, self.container, self.art_label, self.title_label, self.artist_label, self.waveform_canvas, self.controls,
                        self.previous_button, self.play_pause_button, self.next_button):
             widget.bind("<Enter>", self._pointer_enter)
             widget.bind("<Leave>", self._pointer_leave)
@@ -104,6 +117,7 @@ class DesktopOverlay(tk.Toplevel):
         self.attributes("-alpha", self._opacity)
         self._apply_scale(request_art=False)
         self._unsubscribe = controller.subscribe_state(self._on_state)
+        self._unsubscribe_position = controller.subscribe_position(self._on_position)
 
     @property
     def layout_settings(self) -> dict[str, object]:
@@ -122,7 +136,8 @@ class DesktopOverlay(tk.Toplevel):
         return max(0.6, min(1.0, opacity)) if opacity == opacity else 1.0
 
     def _dimensions(self) -> tuple[int, int, int]:
-        return round(self.WIDTH * self._scale), round(self.HEIGHT * self._scale), round(self.ART_SIZE * self._scale)
+        height = self.HEIGHT + (72 if self._waveform_enabled else 0)
+        return round(self.WIDTH * self._scale), round(height * self._scale), round(self.ART_SIZE * self._scale)
 
     def _apply_scale(self, *, request_art: bool = True) -> None:
         width, height, art_size = self._dimensions()
@@ -140,6 +155,13 @@ class DesktopOverlay(tk.Toplevel):
         self.artist_label.configure(font=("Segoe UI", max(7, round(9 * self._scale))))
         for button in (self.previous_button, self.play_pause_button, self.next_button):
             button.configure(font=("Segoe UI Symbol", max(7, round(9 * self._scale))))
+        if self._waveform_enabled:
+            self.waveform_canvas.place(x=margin, y=round(108 * self._scale),
+                                       width=width - 2 * margin, height=round(48 * self._scale))
+            if self._waveform_peaks is not None:
+                self._draw_waveform()
+        else:
+            self.waveform_canvas.place_forget()
         if request_art:
             self._art_identity = None
             if self.state() != "withdrawn":
@@ -170,7 +192,8 @@ class DesktopOverlay(tk.Toplevel):
             return
         monitor = self._clamp_to_monitor()
         self._layout = save_layout(self._rect(), monitor, scale=self._scale)
-        self._layout.update({"topmost": self._topmost, "locked": self._locked, "opacity": self._opacity})
+        self._layout.update({"topmost": self._topmost, "locked": self._locked,
+                             "opacity": self._opacity, "waveform_visible": self._waveform_enabled})
         if self._on_layout_changed is not None:
             self._on_layout_changed(self.layout_settings)
 
@@ -201,6 +224,89 @@ class DesktopOverlay(tk.Toplevel):
         self._opacity = self._normalized_opacity(value)
         self.attributes("-alpha", self._opacity)
         self._persist_layout()
+
+    def set_waveform_visible(self, visible: bool) -> None:
+        visible = bool(visible)
+        if visible == self._waveform_enabled:
+            return
+        self._waveform_enabled = visible
+        self._waveform_var.set(visible)
+        if not visible:
+            self._clear_waveform()
+        self._apply_scale(request_art=False)
+        self._clamp_to_monitor()
+        if visible and self.state() != "withdrawn":
+            self._request_waveform(self._controller.snapshot())
+        self._persist_layout()
+
+    def _clear_waveform(self) -> None:
+        self._waveforms.cancel(self._waveform_request)
+        self._waveform_request = None
+        self._waveform_identity = None
+        self._waveform_peaks = None
+        self.waveform_bars.clear()
+        self._filled_bars = 0
+        self.waveform_canvas.delete("all")
+
+    def _request_waveform(self, state: PlaybackSnapshot) -> None:
+        if not self._waveform_enabled or self.state() == "withdrawn":
+            return
+        track = state.track
+        if track is None:
+            self._clear_waveform()
+            return
+        identity = (state.track_generation, track.normalized_path, track.file_size, track.mtime_ns)
+        if identity == self._waveform_identity:
+            return
+        self._clear_waveform()
+        self._waveform_identity = identity
+        self.waveform_canvas.create_text(8, 24, anchor="w", text="Loading waveform…", fill="#aaaaaa", tags="placeholder")
+
+        def delivered(peaks: tuple[float, ...] | None) -> None:
+            if self._closed or not self._waveform_enabled or self.state() == "withdrawn" or identity != self._waveform_identity:
+                return
+            self._waveform_request = None
+            if peaks is None:
+                self.waveform_canvas.delete("all")
+                self.waveform_canvas.create_text(8, 24, anchor="w", text="Waveform unavailable", fill="#aaaaaa")
+                return
+            self._waveform_peaks = peaks
+            self._draw_waveform()
+
+        self._waveform_request = self._waveforms.request(track.path, track.file_size, track.mtime_ns, delivered)
+
+    def _draw_waveform(self) -> None:
+        peaks = self._waveform_peaks
+        if peaks is None:
+            return
+        self.waveform_canvas.delete("all")
+        self.waveform_bars.clear()
+        self._filled_bars = 0
+        width = round((self.WIDTH - 24) * self._scale)
+        height = round(48 * self._scale)
+        center = height / 2
+        for index, peak in enumerate(peaks):
+            x = (index + 0.5) * width / len(peaks)
+            half_height = max(1.0, peak * (height / 2 - 4))
+            item = self.waveform_canvas.create_line(x, center - half_height, x, center + half_height,
+                                                    fill="#777777", width=max(1, width / len(peaks) * 0.65))
+            self.waveform_bars.append(item)
+        state = self._controller.snapshot()
+        self._on_position(PositionUpdate(state.track_generation, state.position_s, state.duration_s))
+
+    def _on_position(self, update: PositionUpdate) -> None:
+        if self._closed or not self._waveform_enabled or not self.waveform_bars:
+            return
+        if update.track_generation != self._controller.snapshot().track_generation:
+            return
+        count = int(max(0.0, min(1.0, update.position_s / update.duration_s)) * len(self.waveform_bars)) if update.duration_s > 0 else 0
+        if count > self._filled_bars:
+            for item in self.waveform_bars[self._filled_bars:count]:
+                self.waveform_canvas.itemconfigure(item, fill="#65c8ff")
+        elif count < self._filled_bars:
+            for item in self.waveform_bars[count:self._filled_bars]:
+                self.waveform_canvas.itemconfigure(item, fill="#777777")
+        self._filled_bars = count
 
     def open_main_player(self) -> None:
         root = self.master
@@ -267,11 +373,13 @@ class DesktopOverlay(tk.Toplevel):
             self.title_var.set("Nothing playing")
             self.artist_var.set("")
             self._clear_art()
+            self._clear_waveform()
             return
         self.title_var.set(self._shorten(track.display_title))
         self.artist_var.set(self._shorten(track.artist or "Unknown artist"))
         if self.state() != "withdrawn":
             self._request_art(state)
+            self._request_waveform(state)
 
     def _clear_art(self) -> None:
         self._artwork.cancel(self._art_request)
@@ -332,11 +440,13 @@ class DesktopOverlay(tk.Toplevel):
         self.withdraw()
         self.controls.place_forget()
         self._clear_art()
+        self._clear_waveform()
 
     def close(self) -> None:
         if self._closed:
             return
         self._unsubscribe()
+        self._unsubscribe_position()
         self.hide()
         self._closed = True
         self.destroy()

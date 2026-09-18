@@ -25,6 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 from desktop_overlay import DesktopOverlay
 from overlay_placement import enable_per_monitor_dpi_awareness
 from overlay_resources import ArtworkService
+from waveform_service import WaveformService
 from playback_controller import (
     CommandFailure,
     PlaybackController,
@@ -218,6 +219,7 @@ class MusicPlayer(tk.Tk):
         self.startup_restore_allowed = True
 
         self.artwork = ArtworkService()
+        self.waveforms = WaveformService()
         self.overlay: Optional[DesktopOverlay] = None
         raw_overlay_layout = self.config_data.get("overlay_layout", {})
         self._overlay_layout: dict[str, object] = dict(raw_overlay_layout) if isinstance(raw_overlay_layout, dict) else {}
@@ -388,7 +390,7 @@ class MusicPlayer(tk.Tk):
         if visible:
             if self.overlay is None:
                 self.overlay = DesktopOverlay(
-                    self, self.controller, self.artwork,
+                    self, self.controller, self.artwork, self.waveforms,
                     on_hide=lambda: self._set_overlay_visible(False),
                     initial_layout=self._overlay_layout,
                     on_layout_changed=self._overlay_layout_changed,
@@ -2585,6 +2587,7 @@ class MusicPlayer(tk.Tk):
             self._apply_scan_result(epoch, mode, tracks)
 
         self.artwork.drain()
+        self.waveforms.drain()
 
         self.controller.poll()
         if not self.shutting_down:
@@ -2809,6 +2812,7 @@ class MusicPlayer(tk.Tk):
             self.overlay = None
         self.artwork.cancel(self._main_art_request)
         self.artwork.close()
+        self.waveforms.close()
         self._state_unsubscribe()
         self._position_unsubscribe()
         self._failure_unsubscribe()

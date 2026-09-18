@@ -116,6 +116,52 @@ class DesktopOverlayTests(unittest.TestCase):
         self.assertTrue(layout["locked"])
         self.assertEqual(overlay.winfo_width(), 415)
 
+    def test_hover_controls_follow_and_control_shared_playback(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.controller.replace_queue([
+            TrackInfo(self.audio_paths[0], 2, "First", "Artist A"),
+            TrackInfo(self.audio_paths[1], 2, "Second", "Artist B"),
+        ])
+        self.app.update()
+        overlay.container.event_generate("<Enter>")
+        self.app.update()
+        self.assertTrue(overlay.controls.winfo_ismapped())
+        overlay.play_pause_button.invoke()
+        self.assertEqual(self.app.controller.snapshot().status, "playing")
+        self.assertEqual(overlay.play_pause_button.cget("text"), "⏸")
+        overlay.next_button.invoke()
+        self.assertEqual(self.app.controller.snapshot().current_index, 1)
+        overlay.previous_button.invoke()
+        self.assertEqual(self.app.controller.snapshot().current_index, 0)
+        overlay.play_pause_button.invoke()
+        self.assertEqual(self.app.controller.snapshot().status, "paused")
+        overlay.container.event_generate("<Leave>", x=-1, y=-1)
+        self.app.update()
+        self.assertFalse(overlay.controls.winfo_ismapped())
+
+    def test_open_main_player_restores_and_focuses_main_window(self):
+        self.app._set_overlay_visible(True)
+        self.app.update()
+        self.app.iconify()
+        self.app.update()
+
+        self.app.overlay.open_main_player()
+        self.app.update()
+
+        self.assertEqual(self.app.state(), "normal")
+        self.assertEqual(self.app.focus_get(), self.app)
+
+    def test_opacity_is_applied_and_saved_with_overlay_layout(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        overlay.set_opacity(0.8)
+        self.app._save_config()
+
+        config = json.loads(player_module.CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertAlmostEqual(float(overlay.attributes("-alpha")), 0.8, places=2)
+        self.assertEqual(config["overlay_layout"]["opacity"], 0.8)
+
     def test_overlay_shows_only_active_track_and_follows_pause_and_skip(self):
         self.app._set_overlay_visible(True)
         self.app.controller.replace_queue([

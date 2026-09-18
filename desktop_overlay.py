@@ -51,6 +51,7 @@ class DesktopOverlay(tk.Toplevel):
         self._scale = clamp_scale(self._layout.get("scale", DEFAULT_SCALE))
         self._topmost = bool(self._layout.get("topmost", True))
         self._locked = bool(self._layout.get("locked", False))
+        self._opacity = self._normalized_opacity(self._layout.get("opacity", 1.0))
         self._placement_initialized = False
         self._monitor_check_job: str | None = None
         self._drag_origin: tuple[int, int, int, int] | None = None
@@ -66,6 +67,13 @@ class DesktopOverlay(tk.Toplevel):
         self.artist_var = tk.StringVar(value="")
         self.title_label = tk.Label(self.container, textvariable=self.title_var, bg="#2e2e2e", fg="#ffffff", anchor="w")
         self.artist_label = tk.Label(self.container, textvariable=self.artist_var, bg="#2e2e2e", fg="#cfcfcf", anchor="w")
+        self.controls = tk.Frame(self.container, bg="#2e2e2e")
+        button_style = {"width": 2, "takefocus": False, "padx": 1, "pady": 0, "borderwidth": 1}
+        self.previous_button = tk.Button(self.controls, text="⏮", command=controller.previous, **button_style)
+        self.play_pause_button = tk.Button(self.controls, text="▶", command=controller.toggle_pause, **button_style)
+        self.next_button = tk.Button(self.controls, text="⏭", command=controller.next, **button_style)
+        for button in (self.previous_button, self.play_pause_button, self.next_button):
+            button.pack(side="left", padx=2)
         self._topmost_var = tk.BooleanVar(value=self._topmost)
         self._locked_var = tk.BooleanVar(value=self._locked)
         self._layout_menu = tk.Menu(self, tearoff=0, bg="#2e2e2e", fg="#ffffff", activebackground="#555555", activeforeground="#ffffff")
@@ -75,13 +83,25 @@ class DesktopOverlay(tk.Toplevel):
         for label, scale in (("Small", 0.75), ("Normal", 1.0), ("Large", 1.25), ("Extra Large", 1.5)):
             scale_menu.add_command(label=label, command=lambda value=scale: self.set_scale(value))
         self._layout_menu.add_cascade(label="Scale", menu=scale_menu)
+        opacity_menu = tk.Menu(self._layout_menu, tearoff=0, bg="#2e2e2e", fg="#ffffff", activebackground="#555555", activeforeground="#ffffff")
+        for label, opacity in (("60%", 0.6), ("80%", 0.8), ("100%", 1.0)):
+            opacity_menu.add_command(label=label, command=lambda value=opacity: self.set_opacity(value))
+        self._layout_menu.add_cascade(label="Opacity", menu=opacity_menu)
+        self._layout_menu.add_separator()
+        self._layout_menu.add_command(label="Open Main Player", command=self.open_main_player)
 
         for widget in (self.container, self.art_label, self.title_label, self.artist_label):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._finish_drag)
             widget.bind("<Button-3>", self._show_layout_menu)
+        for widget in (self, self.container, self.art_label, self.title_label, self.artist_label, self.controls,
+                       self.previous_button, self.play_pause_button, self.next_button):
+            widget.bind("<Enter>", self._pointer_enter)
+            widget.bind("<Leave>", self._pointer_leave)
+        self.art_label.bind("<Double-Button-1>", lambda _event: self.open_main_player())
         self._apply_topmost()
+        self.attributes("-alpha", self._opacity)
         self._apply_scale(request_art=False)
         self._unsubscribe = controller.subscribe_state(self._on_state)
 
@@ -92,6 +112,14 @@ class DesktopOverlay(tk.Toplevel):
     @staticmethod
     def _shorten(value: str, limit: int = 29) -> str:
         return value if len(value) <= limit else value[: limit - 1] + "…"
+
+    @staticmethod
+    def _normalized_opacity(value: object) -> float:
+        try:
+            opacity = float(value)
+        except (TypeError, ValueError):
+            return 1.0
+        return max(0.6, min(1.0, opacity)) if opacity == opacity else 1.0
 
     def _dimensions(self) -> tuple[int, int, int]:
         return round(self.WIDTH * self._scale), round(self.HEIGHT * self._scale), round(self.ART_SIZE * self._scale)
@@ -104,10 +132,14 @@ class DesktopOverlay(tk.Toplevel):
         self.geometry(f"{width}x{height}+{self.winfo_x()}+{self.winfo_y()}")
         self.art_label.place(x=margin, y=margin, width=art_size, height=art_size)
         self.title_label.place(x=text_x, y=round(24 * self._scale), width=text_width, height=round(26 * self._scale))
-        self.artist_label.place(x=text_x, y=round(52 * self._scale), width=text_width, height=round(21 * self._scale))
+        self.artist_label.place(x=text_x, y=round(44 * self._scale), width=text_width, height=round(17 * self._scale))
+        if self.controls.winfo_manager():
+            self.controls.place(x=text_x, y=round(62 * self._scale))
         self.art_label.configure(font=("Segoe UI", max(7, round(8 * self._scale))))
         self.title_label.configure(font=("Segoe UI", max(8, round(11 * self._scale)), "bold"))
         self.artist_label.configure(font=("Segoe UI", max(7, round(9 * self._scale))))
+        for button in (self.previous_button, self.play_pause_button, self.next_button):
+            button.configure(font=("Segoe UI Symbol", max(7, round(9 * self._scale))))
         if request_art:
             self._art_identity = None
             if self.state() != "withdrawn":
@@ -138,7 +170,7 @@ class DesktopOverlay(tk.Toplevel):
             return
         monitor = self._clamp_to_monitor()
         self._layout = save_layout(self._rect(), monitor, scale=self._scale)
-        self._layout.update({"topmost": self._topmost, "locked": self._locked})
+        self._layout.update({"topmost": self._topmost, "locked": self._locked, "opacity": self._opacity})
         if self._on_layout_changed is not None:
             self._on_layout_changed(self.layout_settings)
 
@@ -164,6 +196,33 @@ class DesktopOverlay(tk.Toplevel):
         self._apply_scale()
         self._clamp_to_monitor()
         self._persist_layout()
+
+    def set_opacity(self, value: float) -> None:
+        self._opacity = self._normalized_opacity(value)
+        self.attributes("-alpha", self._opacity)
+        self._persist_layout()
+
+    def open_main_player(self) -> None:
+        root = self.master
+        if root is None:
+            return
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def _pointer_enter(self, _event: tk.Event) -> None:
+        if self._closed or self.state() == "withdrawn":
+            return
+        self.controls.place(x=round(98 * self._scale), y=round(62 * self._scale))
+
+    def _pointer_leave(self, event: tk.Event) -> None:
+        if self._closed:
+            return
+        x = event.x_root
+        y = event.y_root
+        if not (self.winfo_rootx() <= x < self.winfo_rootx() + self.winfo_width()
+                and self.winfo_rooty() <= y < self.winfo_rooty() + self.winfo_height()):
+            self.controls.place_forget()
 
     def _show_layout_menu(self, event: tk.Event) -> None:
         if not self._closed:
@@ -203,6 +262,7 @@ class DesktopOverlay(tk.Toplevel):
         if self._closed:
             return
         track = state.track
+        self.play_pause_button.configure(text="⏸" if state.status == "playing" else "▶")
         if track is None:
             self.title_var.set("Nothing playing")
             self.artist_var.set("")
@@ -270,6 +330,7 @@ class DesktopOverlay(tk.Toplevel):
             self.after_cancel(self._monitor_check_job)
             self._monitor_check_job = None
         self.withdraw()
+        self.controls.place_forget()
         self._clear_art()
 
     def close(self) -> None:

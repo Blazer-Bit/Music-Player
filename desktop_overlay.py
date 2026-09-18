@@ -76,6 +76,8 @@ class DesktopOverlay(tk.Toplevel):
         self._filled_bars = 0
         self._placement_initialized = False
         self._monitor_check_job: str | None = None
+        self._transition_job: str | None = None
+        self._last_transition_generation = -1
         self._drag_origin: tuple[int, int, int, int] | None = None
         self._art_request: int | None = None
         self._art_identity: tuple[object, ...] | None = None
@@ -567,8 +569,32 @@ class DesktopOverlay(tk.Toplevel):
         return None
 
     def _schedule_monitor_check(self) -> None:
-        if not self._closed and self.state() != "withdrawn":
+        if not self._closed and self._monitor_check_job is None and self.state() != "withdrawn":
             self._monitor_check_job = self.after(self.MONITOR_POLL_MS, self._check_monitor)
+
+    def _cancel_transition(self) -> None:
+        if self._transition_job is not None:
+            self.after_cancel(self._transition_job)
+            self._transition_job = None
+        self.title_label.configure(fg="#ffffff")
+        self.artist_label.configure(fg="#cfcfcf")
+
+    def _start_transition(self) -> None:
+        self._cancel_transition()
+        self.title_label.configure(fg="#8c8c8c")
+        self.artist_label.configure(fg="#858585")
+        colors = (("#b2b2b2", "#a5a5a5"), ("#dedede", "#bcbcbc"), ("#ffffff", "#cfcfcf"))
+
+        def step(index: int) -> None:
+            self._transition_job = None
+            if self._closed or self.state() == "withdrawn":
+                return
+            self.title_label.configure(fg=colors[index][0])
+            self.artist_label.configure(fg=colors[index][1])
+            if index + 1 < len(colors):
+                self._transition_job = self.after(45, step, index + 1)
+
+        self._transition_job = self.after(45, step, 0)
 
     def _check_monitor(self) -> None:
         self._monitor_check_job = None
@@ -586,6 +612,7 @@ class DesktopOverlay(tk.Toplevel):
         track = state.track
         self.play_pause_button.configure(text="⏸" if state.status == "playing" else "▶")
         if track is None:
+            self._cancel_transition()
             self.title_var.set("Nothing playing")
             self.artist_var.set("")
             self._clear_art()
@@ -595,6 +622,9 @@ class DesktopOverlay(tk.Toplevel):
         self.title_var.set(self._shorten(track.display_title))
         self.artist_var.set(self._shorten(track.artist or "Unknown artist"))
         if self.state() != "withdrawn":
+            if state.track_generation != self._last_transition_generation:
+                self._last_transition_generation = state.track_generation
+                self._start_transition()
             self._request_art(state)
             self._request_waveform(state)
             self._request_lyrics(state)
@@ -652,10 +682,13 @@ class DesktopOverlay(tk.Toplevel):
     def hide(self) -> None:
         if self._closed:
             return
+        if self._edit_layout:
+            self.set_edit_layout(False)
         if self._monitor_check_job is not None:
             self.after_cancel(self._monitor_check_job)
             self._monitor_check_job = None
         self.withdraw()
+        self._cancel_transition()
         self.controls.place_forget()
         self._clear_art()
         self._clear_waveform()

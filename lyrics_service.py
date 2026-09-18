@@ -24,6 +24,7 @@ from playback_controller import TrackSnapshot
 
 
 CACHE_VERSION = 1
+CACHE_MISS_TTL_SECONDS = 6 * 60 * 60
 DEFAULT_CACHE_DIR = Path.home() / ".offline_music_player_cache" / "lyrics"
 _STAMP = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _OFFSET = re.compile(r"^\[offset:([+-]?\d+)\]$", re.IGNORECASE)
@@ -232,8 +233,12 @@ class LyricsService:
     def _read_cache(self, path: Path) -> LyricsResult | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("version") != CACHE_VERSION or data.get("status") not in ("found", "instrumental"):
+            if data.get("version") != CACHE_VERSION or data.get("status") not in ("found", "instrumental", "unavailable"):
                 return None
+            if data["status"] == "unavailable":
+                cached_at = float(data["cached_at"])
+                if not math.isfinite(cached_at) or time.time() - cached_at >= CACHE_MISS_TTL_SECONDS:
+                    return None
             lines = tuple(LyricLine(float(row[0]), str(row[1])) for row in data["lines"])
             if any(not math.isfinite(line.time_s) or line.time_s < 0 or line.time_s > 86400 for line in lines):
                 return None
@@ -251,12 +256,21 @@ class LyricsService:
                 "source": {"path": str(track.path.resolve()), "size": track.file_size,
                            "mtime_ns": track.mtime_ns},
                 "status": result.status, "provider_id": result.provider_id,
+                "cached_at": time.time(),
                 "lines": [[line.time_s, line.text] for line in result.lines],
                 "plain_text": result.plain_text,
             }, ensure_ascii=False), encoding="utf-8")
             temporary.replace(path)
         except OSError as err:
             logging.debug("Could not cache lyrics for %s: %s", track.path, err)
+
+    def _cache_unavailable(self, track: TrackSnapshot) -> LyricsResult:
+        result = LyricsResult("unavailable", "none")
+        cache_path = self._cache_path(track)
+        existing = self._read_cache(cache_path)
+        if existing is None or existing.status == "unavailable":
+            self._write_cache(cache_path, track, result)
+        return result
 
     def _resolve(self, track: TrackSnapshot, force_online: bool) -> LyricsResult:
         if not force_online:
@@ -293,7 +307,7 @@ class LyricsService:
             logging.debug("Lyrics lookup failed for %s: %s", track.path, err)
             return LyricsResult("error", "none", message=str(err))
         if not isinstance(candidate, dict):
-            return LyricsResult("unavailable", "none")
+            return self._cache_unavailable(track)
         try:
             provider_id = int(candidate["id"]) if candidate.get("id") is not None else None
         except (TypeError, ValueError):
@@ -312,7 +326,7 @@ class LyricsService:
             elif parsed.plain_text:
                 result = LyricsResult("found", "lrclib", plain_text=parsed.plain_text, provider_id=provider_id)
             else:
-                return LyricsResult("unavailable", "none")
+                return self._cache_unavailable(track)
         self._write_cache(self._cache_path(track), track, result)
         return result
 

@@ -445,6 +445,38 @@ class DesktopOverlayTests(unittest.TestCase):
         self.assertEqual(self.app.overlay.layout_settings["header_order"], ["art", "metadata"])
         self.assertEqual(self.app.overlay.layout_settings["lower_order"], ["waveform", "lyrics"])
 
+    def test_repeated_show_schedules_only_one_monitor_check_and_close_cancels_it(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        scheduled = overlay._monitor_check_job
+        self.assertIsNotNone(scheduled)
+        overlay.show()
+        overlay.show()
+        self.assertEqual(overlay._monitor_check_job, scheduled)
+        overlay.close()
+        pending = set(self.app.tk.call("after", "info"))
+        self.assertNotIn(scheduled, pending)
+
+    def test_track_change_transition_stops_when_overlay_hides(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.controller.replace_queue([TrackInfo(self.audio_paths[0], 2, "First", "Artist A")])
+        self.assertTrue(self.app.controller.play(0))
+        transition = overlay._transition_job
+        self.assertIsNotNone(transition)
+        self.app._set_overlay_visible(False)
+        self.assertIsNone(overlay._transition_job)
+        self.assertNotIn(transition, set(self.app.tk.call("after", "info")))
+        self.assertEqual(overlay.title_label.cget("fg"), "#ffffff")
+
+    def test_hiding_overlay_exits_transient_edit_layout_mode(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        overlay.set_edit_layout(True)
+        self.app._set_overlay_visible(False)
+        self.app._set_overlay_visible(True)
+        self.assertFalse(overlay.edit_layout_enabled)
+
     def test_overlay_shows_only_active_track_and_follows_pause_and_skip(self):
         self.app._set_overlay_visible(True)
         self.app.controller.replace_queue([

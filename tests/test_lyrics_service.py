@@ -165,6 +165,40 @@ class LyricsServiceTests(unittest.TestCase):
         self.assertEqual(match, rows[-1])
         self.assertIn("track_name=Song", get_json.call_args_list[0].args[0])
 
+    def test_unavailable_online_result_is_cached_temporarily_and_search_again_bypasses_it(self):
+        calls = []
+        svc = self.service(provider=lambda _: calls.append(1))
+        for _ in range(2):
+            results = []
+            svc.request(self.track, results.append)
+            self.assertEqual(self.await_result(svc, results).status, "unavailable")
+        self.assertEqual(len(calls), 1)
+        results = []
+        svc.search_again(self.track, results.append)
+        self.await_result(svc, results)
+        self.assertEqual(len(calls), 2)
+        cached = next(self.cache.glob("*.json"))
+        raw = json.loads(cached.read_text(encoding="utf-8"))
+        raw["cached_at"] = 0
+        cached.write_text(json.dumps(raw), encoding="utf-8")
+        results = []
+        svc.request(self.track, results.append)
+        self.await_result(svc, results)
+        self.assertEqual(len(calls), 3)
+
+    def test_failed_search_again_preserves_previously_cached_lyrics(self):
+        responses = iter([{"plainLyrics": "Saved words", "id": 5}, None])
+        svc = self.service(provider=lambda _: next(responses))
+        initial = []
+        svc.request(self.track, initial.append)
+        self.assertEqual(self.await_result(svc, initial).plain_text, "Saved words")
+        retry = []
+        svc.search_again(self.track, retry.append)
+        self.assertEqual(self.await_result(svc, retry).status, "unavailable")
+        again = []
+        svc.request(self.track, again.append)
+        self.assertEqual(self.await_result(svc, again).plain_text, "Saved words")
+
 
 if __name__ == "__main__":
     unittest.main()

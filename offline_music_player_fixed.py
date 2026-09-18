@@ -392,7 +392,7 @@ class MusicPlayer(tk.Tk):
         if visible:
             if self.overlay is None:
                 self.overlay = DesktopOverlay(
-                    self, self.controller, self.artwork, self.waveforms,
+                    self, self.controller, self.artwork, self.waveforms, self.lyrics,
                     on_hide=lambda: self._set_overlay_visible(False),
                     initial_layout=self._overlay_layout,
                     on_layout_changed=self._overlay_layout_changed,

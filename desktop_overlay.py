@@ -18,6 +18,7 @@ from overlay_placement import (
     save_layout,
 )
 from overlay_resources import ArtworkService
+from lyrics_service import LyricsResult, LyricsService, LyricLine, active_line_index
 from playback_controller import PlaybackController, PlaybackSnapshot, PositionUpdate
 from waveform_service import WaveformService
 
@@ -34,6 +35,7 @@ class DesktopOverlay(tk.Toplevel):
         controller: PlaybackController,
         artwork: ArtworkService,
         waveforms: WaveformService,
+        lyrics: LyricsService,
         on_hide: Callable[[], None],
         *,
         initial_layout: Mapping[str, object] | None = None,
@@ -48,6 +50,7 @@ class DesktopOverlay(tk.Toplevel):
         self._controller = controller
         self._artwork = artwork
         self._waveforms = waveforms
+        self._lyrics = lyrics
         self._on_layout_changed = on_layout_changed
         self._monitor_provider = monitor_provider
         self._layout = dict(initial_layout or {})
@@ -56,6 +59,12 @@ class DesktopOverlay(tk.Toplevel):
         self._locked = bool(self._layout.get("locked", False))
         self._opacity = self._normalized_opacity(self._layout.get("opacity", 1.0))
         self._waveform_enabled = bool(self._layout.get("waveform_visible", False))
+        self._lyrics_enabled = bool(self._layout.get("lyrics_visible", False))
+        self._lyrics_request: int | None = None
+        self._lyrics_identity: tuple[object, ...] | None = None
+        self._lyrics_serial = 0
+        self._lyric_lines: tuple[LyricLine, ...] = ()
+        self._lyric_index = -2
         self._waveform_request: int | None = None
         self._waveform_identity: tuple[object, ...] | None = None
         self._waveform_peaks: tuple[float, ...] | None = None
@@ -77,6 +86,10 @@ class DesktopOverlay(tk.Toplevel):
         self.title_label = tk.Label(self.container, textvariable=self.title_var, bg="#2e2e2e", fg="#ffffff", anchor="w")
         self.artist_label = tk.Label(self.container, textvariable=self.artist_var, bg="#2e2e2e", fg="#cfcfcf", anchor="w")
         self.waveform_canvas = tk.Canvas(self.container, bg="#202020", highlightthickness=0)
+        self.lyrics_text = tk.Text(self.container, bg="#202020", fg="#cfcfcf", relief="flat",
+                                   wrap="word", state="disabled", cursor="arrow", takefocus=False,
+                                   highlightthickness=0, padx=7, pady=4)
+        self.lyrics_text.tag_configure("current_lyric", foreground="#65c8ff", font=("Segoe UI", 10, "bold"))
         self.controls = tk.Frame(self.container, bg="#2e2e2e")
         button_style = {"width": 2, "takefocus": False, "padx": 1, "pady": 0, "borderwidth": 1}
         self.previous_button = tk.Button(self.controls, text="⏮", command=controller.previous, **button_style)
@@ -96,6 +109,10 @@ class DesktopOverlay(tk.Toplevel):
         self._waveform_var = tk.BooleanVar(value=self._waveform_enabled)
         self._layout_menu.add_checkbutton(label="Show Waveform", variable=self._waveform_var,
                                           command=lambda: self.set_waveform_visible(self._waveform_var.get()))
+        self._lyrics_var = tk.BooleanVar(value=self._lyrics_enabled)
+        self._layout_menu.add_checkbutton(label="Show Lyrics", variable=self._lyrics_var,
+                                          command=lambda: self.set_lyrics_visible(self._lyrics_var.get()))
+        self._layout_menu.add_command(label="Search Again for Lyrics", command=self.search_again_lyrics)
         opacity_menu = tk.Menu(self._layout_menu, tearoff=0, bg="#2e2e2e", fg="#ffffff", activebackground="#555555", activeforeground="#ffffff")
         for label, opacity in (("60%", 0.6), ("80%", 0.8), ("100%", 1.0)):
             opacity_menu.add_command(label=label, command=lambda value=opacity: self.set_opacity(value))
@@ -103,12 +120,12 @@ class DesktopOverlay(tk.Toplevel):
         self._layout_menu.add_separator()
         self._layout_menu.add_command(label="Open Main Player", command=self.open_main_player)
 
-        for widget in (self.container, self.art_label, self.title_label, self.artist_label, self.waveform_canvas):
+        for widget in (self.container, self.art_label, self.title_label, self.artist_label, self.waveform_canvas, self.lyrics_text):
             widget.bind("<ButtonPress-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._finish_drag)
             widget.bind("<Button-3>", self._show_layout_menu)
-        for widget in (self, self.container, self.art_label, self.title_label, self.artist_label, self.waveform_canvas, self.controls,
+        for widget in (self, self.container, self.art_label, self.title_label, self.artist_label, self.waveform_canvas, self.lyrics_text, self.controls,
                        self.previous_button, self.play_pause_button, self.next_button):
             widget.bind("<Enter>", self._pointer_enter)
             widget.bind("<Leave>", self._pointer_leave)
@@ -136,7 +153,7 @@ class DesktopOverlay(tk.Toplevel):
         return max(0.6, min(1.0, opacity)) if opacity == opacity else 1.0
 
     def _dimensions(self) -> tuple[int, int, int]:
-        height = self.HEIGHT + (72 if self._waveform_enabled else 0)
+        height = self.HEIGHT + (72 if self._waveform_enabled else 0) + (128 if self._lyrics_enabled else 0)
         return round(self.WIDTH * self._scale), round(height * self._scale), round(self.ART_SIZE * self._scale)
 
     def _apply_scale(self, *, request_art: bool = True) -> None:
@@ -162,6 +179,14 @@ class DesktopOverlay(tk.Toplevel):
                 self._draw_waveform()
         else:
             self.waveform_canvas.place_forget()
+        if self._lyrics_enabled:
+            lyrics_y = self.HEIGHT + (72 if self._waveform_enabled else 0) + 8
+            self.lyrics_text.place(x=margin, y=round(lyrics_y * self._scale),
+                                   width=width - 2 * margin, height=round(112 * self._scale))
+        else:
+            self.lyrics_text.place_forget()
+        self.lyrics_text.configure(font=("Segoe UI", max(8, round(9 * self._scale))))
+        self.lyrics_text.tag_configure("current_lyric", font=("Segoe UI", max(8, round(10 * self._scale)), "bold"))
         if request_art:
             self._art_identity = None
             if self.state() != "withdrawn":
@@ -193,7 +218,8 @@ class DesktopOverlay(tk.Toplevel):
         monitor = self._clamp_to_monitor()
         self._layout = save_layout(self._rect(), monitor, scale=self._scale)
         self._layout.update({"topmost": self._topmost, "locked": self._locked,
-                             "opacity": self._opacity, "waveform_visible": self._waveform_enabled})
+                              "opacity": self._opacity, "waveform_visible": self._waveform_enabled,
+                              "lyrics_visible": self._lyrics_enabled})
         if self._on_layout_changed is not None:
             self._on_layout_changed(self.layout_settings)
 
@@ -238,6 +264,99 @@ class DesktopOverlay(tk.Toplevel):
         if visible and self.state() != "withdrawn":
             self._request_waveform(self._controller.snapshot())
         self._persist_layout()
+
+    def set_lyrics_visible(self, visible: bool) -> None:
+        visible = bool(visible)
+        if visible == self._lyrics_enabled:
+            return
+        self._lyrics_enabled = visible
+        self._lyrics_var.set(visible)
+        if not visible:
+            self._clear_lyrics()
+        self._apply_scale(request_art=False)
+        self._clamp_to_monitor()
+        if visible and self.state() != "withdrawn":
+            self._request_lyrics(self._controller.snapshot())
+        self._persist_layout()
+
+    def _set_lyrics_text(self, content: str) -> None:
+        self.lyrics_text.configure(state="normal")
+        self.lyrics_text.delete("1.0", "end")
+        self.lyrics_text.insert("1.0", content)
+        self.lyrics_text.configure(state="disabled")
+
+    def _clear_lyrics(self) -> None:
+        self._lyrics.cancel(self._lyrics_request)
+        self._lyrics_request = None
+        self._lyrics_identity = None
+        self._lyrics_serial += 1
+        self._lyric_lines = ()
+        self._lyric_index = -2
+        self._set_lyrics_text("")
+
+    def _request_lyrics(self, state: PlaybackSnapshot, *, force_online: bool = False) -> None:
+        if not self._lyrics_enabled or self.state() == "withdrawn":
+            return
+        track = state.track
+        if track is None:
+            self._clear_lyrics()
+            return
+        identity = (state.track_generation, track.normalized_path, track.file_size, track.mtime_ns)
+        if identity == self._lyrics_identity and not force_online:
+            return
+        self._clear_lyrics()
+        self._lyrics_identity = identity
+        serial = self._lyrics_serial
+        self._set_lyrics_text("Loading lyrics…")
+
+        def delivered(result: LyricsResult) -> None:
+            if (self._closed or not self._lyrics_enabled or self.state() == "withdrawn"
+                    or identity != self._lyrics_identity or serial != self._lyrics_serial
+                    or state.track_generation != self._controller.snapshot().track_generation):
+                return
+            self._lyrics_request = None
+            self._lyric_lines = result.lines if result.status == "found" else ()
+            self._lyric_index = -2
+            if result.status == "found":
+                content = "\n".join(line.text for line in result.lines) if result.lines else result.plain_text
+            elif result.status == "instrumental":
+                content = "Instrumental track"
+            elif result.status == "rate_limited":
+                content = "Lyrics provider is temporarily unavailable"
+            elif result.status == "error":
+                content = "Could not load lyrics"
+            else:
+                content = "Lyrics unavailable"
+            self._set_lyrics_text(content)
+            if self._lyric_lines:
+                current = self._controller.snapshot()
+                self._update_lyric_position(PositionUpdate(current.track_generation, current.position_s, current.duration_s))
+
+        if force_online:
+            self._lyrics_request = self._lyrics.search_again(track, delivered)
+        else:
+            self._lyrics_request = self._lyrics.request(track, delivered)
+
+    def search_again_lyrics(self) -> None:
+        if not self._closed and self._lyrics_enabled and self.state() != "withdrawn":
+            self._request_lyrics(self._controller.snapshot(), force_online=True)
+
+    def _update_lyric_position(self, update: PositionUpdate) -> None:
+        if not self._lyrics_enabled or not self._lyric_lines:
+            return
+        if update.track_generation != self._controller.snapshot().track_generation:
+            return
+        index = active_line_index(self._lyric_lines, update.position_s)
+        if index == self._lyric_index:
+            return
+        self._lyric_index = index
+        self.lyrics_text.tag_remove("current_lyric", "1.0", "end")
+        if index >= 0:
+            start = f"{index + 1}.0"
+            self.lyrics_text.tag_add("current_lyric", start, f"{index + 1}.end")
+            self.lyrics_text.see(start)
+        else:
+            self.lyrics_text.see("1.0")
 
     def _clear_waveform(self) -> None:
         self._waveforms.cancel(self._waveform_request)
@@ -295,7 +414,10 @@ class DesktopOverlay(tk.Toplevel):
         self._on_position(PositionUpdate(state.track_generation, state.position_s, state.duration_s))
 
     def _on_position(self, update: PositionUpdate) -> None:
-        if self._closed or not self._waveform_enabled or not self.waveform_bars:
+        if self._closed:
+            return
+        self._update_lyric_position(update)
+        if not self._waveform_enabled or not self.waveform_bars:
             return
         if update.track_generation != self._controller.snapshot().track_generation:
             return
@@ -374,12 +496,14 @@ class DesktopOverlay(tk.Toplevel):
             self.artist_var.set("")
             self._clear_art()
             self._clear_waveform()
+            self._clear_lyrics()
             return
         self.title_var.set(self._shorten(track.display_title))
         self.artist_var.set(self._shorten(track.artist or "Unknown artist"))
         if self.state() != "withdrawn":
             self._request_art(state)
             self._request_waveform(state)
+            self._request_lyrics(state)
 
     def _clear_art(self) -> None:
         self._artwork.cancel(self._art_request)
@@ -441,6 +565,7 @@ class DesktopOverlay(tk.Toplevel):
         self.controls.place_forget()
         self._clear_art()
         self._clear_waveform()
+        self._clear_lyrics()
 
     def close(self) -> None:
         if self._closed:

@@ -9,7 +9,7 @@ from email.utils import format_datetime
 from pathlib import Path
 
 from playback_controller import TrackSnapshot
-from lyrics_service import LyricsService, fetch_lrclib, parse_lrc, retry_after_seconds
+from lyrics_service import LyricsService, active_line_index, fetch_lrclib, parse_lrc, retry_after_seconds
 
 
 class LyricsServiceTests(unittest.TestCase):
@@ -46,6 +46,11 @@ class LyricsServiceTests(unittest.TestCase):
         self.assertEqual([(line.time_s, line.text) for line in result.lines],
                          [(1.7, "Hello"), (2.5, "Next"), (3.7, "Hello")])
         self.assertIn("World", result.plain_text)
+
+    def test_active_line_index_follows_forward_and_backward_seeks(self):
+        lines = parse_lrc("[00:01.00] First\n[00:03.00] Second\n[00:05.00] Third").lines
+        self.assertEqual([active_line_index(lines, position) for position in (0, 1, 4, 5, 2)],
+                         [-1, 0, 1, 2, 0])
 
     def test_retry_after_supports_seconds_and_http_date(self):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)

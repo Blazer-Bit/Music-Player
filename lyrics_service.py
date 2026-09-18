@@ -10,6 +10,7 @@ import queue
 import re
 import threading
 import time
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -53,6 +54,11 @@ class ProviderRateLimited(Exception):
     def __init__(self, retry_after: str | None):
         super().__init__("Lyrics provider is temporarily unavailable")
         self.retry_after = retry_after
+
+
+def active_line_index(lines: tuple[LyricLine, ...], position_s: float) -> int:
+    """Return the most recent timed line, or -1 before the first line."""
+    return bisect_right(lines, position_s, key=lambda line: line.time_s) - 1
 
 
 def retry_after_seconds(value: str | None, now: datetime | None = None) -> float:

@@ -360,6 +360,91 @@ class DesktopOverlayTests(unittest.TestCase):
         self.app.update()
         self.assertEqual((overlay.winfo_x(), overlay.winfo_y()), (original[0] - 60, original[1] - 30))
 
+    def test_edit_layout_swaps_header_modules_and_restores_normal_drag(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.update()
+        original_position = (overlay.winfo_x(), overlay.winfo_y())
+        original_art_x = overlay.art_label.winfo_x()
+        overlay.set_edit_layout(True)
+        target_x = overlay.title_label.winfo_rootx() + 10
+        target_y = overlay.title_label.winfo_rooty() + 10
+        overlay.art_label.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        overlay.art_label.event_generate("<ButtonRelease-1>", x=10, y=10, rootx=target_x, rooty=target_y)
+        self.app.update()
+        self.assertEqual((overlay.winfo_x(), overlay.winfo_y()), original_position)
+        self.assertGreater(overlay.art_label.winfo_x(), original_art_x)
+        self.assertEqual(overlay.layout_settings["header_order"], ["metadata", "art"])
+        overlay.set_edit_layout(False)
+        overlay.container.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        self.app.update()
+        overlay.container.event_generate("<B1-Motion>", x=0, y=0, rootx=40, rooty=70)
+        self.app.update()
+        overlay.container.event_generate("<ButtonRelease-1>", x=0, y=0, rootx=40, rooty=70)
+        self.app.update()
+        self.assertEqual((overlay.winfo_x(), overlay.winfo_y()),
+                         (original_position[0] - 60, original_position[1] - 30))
+
+    def test_edit_layout_swaps_lower_modules_and_persists_across_restart(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        overlay.set_waveform_visible(True)
+        overlay.set_lyrics_visible(True)
+        self.app.update()
+        original_wave_y = overlay.waveform_canvas.winfo_y()
+        overlay.set_edit_layout(True)
+        target_x = overlay.lyrics_text.winfo_rootx() + 10
+        target_y = overlay.lyrics_text.winfo_rooty() + 10
+        overlay.waveform_canvas.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        overlay.waveform_canvas.event_generate("<ButtonRelease-1>", x=10, y=10, rootx=target_x, rooty=target_y)
+        self.app.update()
+        self.assertGreater(overlay.waveform_canvas.winfo_y(), original_wave_y)
+        self.app._save_config()
+        self.app._on_close()
+        self.app = player_module.MusicPlayer()
+        self.app._set_overlay_visible(True)
+        self.app.update()
+        restored = self.app.overlay
+        self.assertEqual(restored.layout_settings["lower_order"], ["lyrics", "waveform"])
+        self.assertFalse(restored.edit_layout_enabled)
+        self.assertGreater(restored.waveform_canvas.winfo_y(), restored.lyrics_text.winfo_y())
+
+    def test_reset_layout_restores_default_module_order(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.update()
+        overlay.set_edit_layout(True)
+        target_x = overlay.title_label.winfo_rootx() + 10
+        target_y = overlay.title_label.winfo_rooty() + 10
+        overlay.art_label.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        overlay.art_label.event_generate("<ButtonRelease-1>", x=10, y=10, rootx=target_x, rooty=target_y)
+        self.assertEqual(overlay.layout_settings["header_order"], ["metadata", "art"])
+        overlay.reset_layout()
+        self.assertEqual(overlay.layout_settings["header_order"], ["art", "metadata"])
+        self.assertFalse(overlay.edit_layout_enabled)
+
+    def test_edit_layout_accepts_drop_on_artist_line(self):
+        self.app._set_overlay_visible(True)
+        overlay = self.app.overlay
+        self.app.update()
+        overlay.set_edit_layout(True)
+        target_x = overlay.artist_label.winfo_rootx() + 10
+        target_y = overlay.artist_label.winfo_rooty() + 10
+        overlay.art_label.event_generate("<ButtonPress-1>", x=10, y=10, rootx=100, rooty=100)
+        overlay.art_label.event_generate("<ButtonRelease-1>", x=10, y=10, rootx=target_x, rooty=target_y)
+        self.assertEqual(overlay.layout_settings["header_order"], ["metadata", "art"])
+
+    def test_invalid_saved_module_order_uses_defaults(self):
+        self.app._set_overlay_visible(True)
+        self.app.overlay.close()
+        self.app.overlay = None
+        self.app._overlay_layout = {"header_order": [{"bad": "value"}, "art"],
+                                    "lower_order": ["lyrics", "lyrics"]}
+        self.app._set_overlay_visible(True)
+        self.app.update()
+        self.assertEqual(self.app.overlay.layout_settings["header_order"], ["art", "metadata"])
+        self.assertEqual(self.app.overlay.layout_settings["lower_order"], ["waveform", "lyrics"])
+
     def test_overlay_shows_only_active_track_and_follows_pause_and_skip(self):
         self.app._set_overlay_visible(True)
         self.app.controller.replace_queue([

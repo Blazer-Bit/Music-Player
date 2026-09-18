@@ -60,6 +60,10 @@ class DesktopOverlay(tk.Toplevel):
         self._opacity = self._normalized_opacity(self._layout.get("opacity", 1.0))
         self._waveform_enabled = bool(self._layout.get("waveform_visible", False))
         self._lyrics_enabled = bool(self._layout.get("lyrics_visible", False))
+        self._header_order = self._validated_order(self._layout.get("header_order"), ("art", "metadata"))
+        self._lower_order = self._validated_order(self._layout.get("lower_order"), ("waveform", "lyrics"))
+        self._edit_layout = False
+        self._drag_module: str | None = None
         self._lyrics_request: int | None = None
         self._lyrics_identity: tuple[object, ...] | None = None
         self._lyrics_serial = 0
@@ -102,6 +106,10 @@ class DesktopOverlay(tk.Toplevel):
         self._layout_menu = tk.Menu(self, tearoff=0, bg="#2e2e2e", fg="#ffffff", activebackground="#555555", activeforeground="#ffffff")
         self._layout_menu.add_checkbutton(label="Always on Top", variable=self._topmost_var, command=lambda: self.set_topmost(self._topmost_var.get()))
         self._layout_menu.add_checkbutton(label="Lock Position", variable=self._locked_var, command=lambda: self.set_locked(self._locked_var.get()))
+        self._edit_layout_var = tk.BooleanVar(value=False)
+        self._layout_menu.add_checkbutton(label="Edit Layout", variable=self._edit_layout_var,
+                                          command=lambda: self.set_edit_layout(self._edit_layout_var.get()))
+        self._layout_menu.add_command(label="Reset Layout", command=self.reset_layout)
         scale_menu = tk.Menu(self._layout_menu, tearoff=0, bg="#2e2e2e", fg="#ffffff", activebackground="#555555", activeforeground="#ffffff")
         for label, scale in (("Small", 0.75), ("Normal", 1.0), ("Large", 1.25), ("Extra Large", 1.5)):
             scale_menu.add_command(label=label, command=lambda value=scale: self.set_scale(value))
@@ -140,6 +148,16 @@ class DesktopOverlay(tk.Toplevel):
     def layout_settings(self) -> dict[str, object]:
         return dict(self._layout)
 
+    @property
+    def edit_layout_enabled(self) -> bool:
+        return self._edit_layout
+
+    @staticmethod
+    def _validated_order(value: object, default: tuple[str, str]) -> tuple[str, str]:
+        if isinstance(value, (list, tuple)) and len(value) == 2 and tuple(value) in (default, default[::-1]):
+            return tuple(value)
+        return default
+
     @staticmethod
     def _shorten(value: str, limit: int = 29) -> str:
         return value if len(value) <= limit else value[: limit - 1] + "…"
@@ -159,10 +177,14 @@ class DesktopOverlay(tk.Toplevel):
     def _apply_scale(self, *, request_art: bool = True) -> None:
         width, height, art_size = self._dimensions()
         margin = round(12 * self._scale)
-        text_x = round(98 * self._scale)
+        art_left = self._header_order[0] == "art"
+        art_x = margin if art_left else width - margin - art_size
+        text_x = round(98 * self._scale) if art_left else margin
         text_width = width - text_x - margin
+        if not art_left:
+            text_width = art_x - text_x - round(14 * self._scale)
         self.geometry(f"{width}x{height}+{self.winfo_x()}+{self.winfo_y()}")
-        self.art_label.place(x=margin, y=margin, width=art_size, height=art_size)
+        self.art_label.place(x=art_x, y=margin, width=art_size, height=art_size)
         self.title_label.place(x=text_x, y=round(24 * self._scale), width=text_width, height=round(26 * self._scale))
         self.artist_label.place(x=text_x, y=round(44 * self._scale), width=text_width, height=round(17 * self._scale))
         if self.controls.winfo_manager():
@@ -172,15 +194,24 @@ class DesktopOverlay(tk.Toplevel):
         self.artist_label.configure(font=("Segoe UI", max(7, round(9 * self._scale))))
         for button in (self.previous_button, self.play_pause_button, self.next_button):
             button.configure(font=("Segoe UI Symbol", max(7, round(9 * self._scale))))
+        lower_positions: dict[str, int] = {}
+        lower_y = self.HEIGHT
+        for module in self._lower_order:
+            if module == "waveform" and self._waveform_enabled:
+                lower_positions[module] = lower_y
+                lower_y += 72
+            elif module == "lyrics" and self._lyrics_enabled:
+                lower_positions[module] = lower_y
+                lower_y += 128
         if self._waveform_enabled:
-            self.waveform_canvas.place(x=margin, y=round(108 * self._scale),
+            self.waveform_canvas.place(x=margin, y=round((lower_positions["waveform"] + 12) * self._scale),
                                        width=width - 2 * margin, height=round(48 * self._scale))
             if self._waveform_peaks is not None:
                 self._draw_waveform()
         else:
             self.waveform_canvas.place_forget()
         if self._lyrics_enabled:
-            lyrics_y = self.HEIGHT + (72 if self._waveform_enabled else 0) + 8
+            lyrics_y = lower_positions["lyrics"] + 8
             self.lyrics_text.place(x=margin, y=round(lyrics_y * self._scale),
                                    width=width - 2 * margin, height=round(112 * self._scale))
         else:
@@ -219,7 +250,8 @@ class DesktopOverlay(tk.Toplevel):
         self._layout = save_layout(self._rect(), monitor, scale=self._scale)
         self._layout.update({"topmost": self._topmost, "locked": self._locked,
                               "opacity": self._opacity, "waveform_visible": self._waveform_enabled,
-                              "lyrics_visible": self._lyrics_enabled})
+                              "lyrics_visible": self._lyrics_enabled,
+                              "header_order": list(self._header_order), "lower_order": list(self._lower_order)})
         if self._on_layout_changed is not None:
             self._on_layout_changed(self.layout_settings)
 
@@ -235,6 +267,27 @@ class DesktopOverlay(tk.Toplevel):
     def set_locked(self, value: bool) -> None:
         self._locked = bool(value)
         self._locked_var.set(self._locked)
+        self._persist_layout()
+
+    def set_edit_layout(self, enabled: bool) -> None:
+        self._edit_layout = bool(enabled)
+        self._edit_layout_var.set(self._edit_layout)
+        self._drag_origin = None
+        self._drag_module = None
+        color = "#65c8ff" if self._edit_layout else "#2e2e2e"
+        thickness = 2 if self._edit_layout else 0
+        for widget in (self.art_label, self.title_label, self.artist_label,
+                       self.waveform_canvas, self.lyrics_text):
+            widget.configure(highlightbackground=color, highlightthickness=thickness,
+                             cursor="fleur" if self._edit_layout else ("arrow" if widget is self.lyrics_text else ""))
+        self.container.configure(highlightbackground=color if self._edit_layout else "#555555")
+
+    def reset_layout(self) -> None:
+        self._header_order = ("art", "metadata")
+        self._lower_order = ("waveform", "lyrics")
+        self.set_edit_layout(False)
+        self._apply_scale(request_art=False)
+        self._clamp_to_monitor()
         self._persist_layout()
 
     def set_scale(self, value: float) -> None:
@@ -441,7 +494,7 @@ class DesktopOverlay(tk.Toplevel):
     def _pointer_enter(self, _event: tk.Event) -> None:
         if self._closed or self.state() == "withdrawn":
             return
-        self.controls.place(x=round(98 * self._scale), y=round(62 * self._scale))
+        self.controls.place(x=self.title_label.winfo_x(), y=round(62 * self._scale))
 
     def _pointer_leave(self, event: tk.Event) -> None:
         if self._closed:
@@ -457,20 +510,61 @@ class DesktopOverlay(tk.Toplevel):
             self._layout_menu.tk_popup(event.x_root, event.y_root)
 
     def _start_drag(self, event: tk.Event) -> None:
+        if self._edit_layout:
+            self._drag_module = self._module_for_widget(event.widget)
+            return "break"
         if not self._locked:
             self._drag_origin = (event.x_root, event.y_root, self.winfo_x(), self.winfo_y())
 
     def _drag(self, event: tk.Event) -> None:
+        if self._edit_layout:
+            return "break"
         if self._drag_origin is None or self._locked:
             return
         start_x, start_y, window_x, window_y = self._drag_origin
         width, height, _ = self._dimensions()
         self.geometry(f"{width}x{height}+{window_x + event.x_root - start_x}+{window_y + event.y_root - start_y}")
 
-    def _finish_drag(self, _event: tk.Event) -> None:
+    def _finish_drag(self, event: tk.Event) -> None:
+        if self._edit_layout:
+            source = self._drag_module
+            self._drag_module = None
+            target = self._module_at(event.x_root, event.y_root)
+            if source != target and source in self._header_order and target in self._header_order:
+                self._header_order = (self._header_order[1], self._header_order[0])
+            elif source != target and source in self._lower_order and target in self._lower_order:
+                self._lower_order = (self._lower_order[1], self._lower_order[0])
+            else:
+                return "break"
+            self._apply_scale(request_art=False)
+            self._persist_layout()
+            return "break"
         if self._drag_origin is not None and not self._locked:
             self._persist_layout()
         self._drag_origin = None
+
+    def _module_for_widget(self, widget: tk.Widget) -> str | None:
+        if widget is self.art_label:
+            return "art"
+        if widget in (self.title_label, self.artist_label):
+            return "metadata"
+        if widget is self.waveform_canvas:
+            return "waveform"
+        if widget is self.lyrics_text:
+            return "lyrics"
+        return None
+
+    def _module_at(self, x: int, y: int) -> str | None:
+        targets = (("art", self.art_label), ("metadata", self.title_label),
+                   ("metadata", self.artist_label),
+                   ("waveform", self.waveform_canvas), ("lyrics", self.lyrics_text))
+        for name, widget in targets:
+            if not widget.winfo_ismapped():
+                continue
+            if (widget.winfo_rootx() <= x < widget.winfo_rootx() + widget.winfo_width()
+                    and widget.winfo_rooty() <= y < widget.winfo_rooty() + widget.winfo_height()):
+                return name
+        return None
 
     def _schedule_monitor_check(self) -> None:
         if not self._closed and self.state() != "withdrawn":

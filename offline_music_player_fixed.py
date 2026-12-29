@@ -23,10 +23,20 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from desktop_overlay import DesktopOverlay
+from desktop_lyrics import DesktopLyrics
+from desktop_artwork import DesktopArtwork
+from desktop_controls import DesktopControls
+from desktop_metadata import DesktopMetadata
 from overlay_placement import enable_per_monitor_dpi_awareness
 from overlay_resources import ArtworkService
 from waveform_service import WaveformService
 from lyrics_service import LyricsService
+from widget_manager import WidgetManager, OVERLAY_ID
+
+LYRICS_WIDGET_ID = "desktop_lyrics"
+ARTWORK_WIDGET_ID = "desktop_artwork"
+CONTROLS_WIDGET_ID = "desktop_controls"
+METADATA_WIDGET_ID = "desktop_metadata"
 from playback_controller import (
     CommandFailure,
     PlaybackController,
@@ -86,8 +96,17 @@ class MusicPlayer(tk.Tk):
         self._position_unsubscribe = self.controller.subscribe_position(self._on_playback_position)
         self._failure_unsubscribe = self.controller.subscribe_failures(self._on_playback_failure)
         self._bind_shortcuts()
-        if bool(self.config_data.get("overlay_visible", False)):
+        if self.widget_manager.get_settings(OVERLAY_ID)["visible"]:
             self._set_overlay_visible(True)
+        if self.widget_manager.get_settings(LYRICS_WIDGET_ID)["visible"]:
+            self._set_desktop_lyrics_visible(True)
+        for widget_id, record in self.widget_manager.export_config()["instances"].items():
+            if isinstance(record, dict) and record.get("type") == "desktop_artwork" and record.get("visible") is True:
+                self._set_desktop_artwork_visible(True, widget_id)
+            elif isinstance(record, dict) and record.get("type") == "desktop_controls" and record.get("visible") is True:
+                self._set_desktop_controls_visible(True, widget_id)
+            elif isinstance(record, dict) and record.get("type") == "desktop_metadata" and record.get("visible") is True:
+                self._set_desktop_metadata_visible(True, widget_id)
         self.poll_job: Optional[str] = self.after(self.POLL_INTERVAL_MS, self._poll_pygame)
         self.restore_job: Optional[str] = self.after(250, self._restore_last_playlist_if_available)
 
@@ -120,6 +139,7 @@ class MusicPlayer(tk.Tk):
     def _save_config(self) -> None:
         try:
             config = {
+                **self.config_data,
                 "version": APP_VERSION,
                 "last_dir": str(self.last_dir) if self.last_dir else "",
                 "last_playlist": [str(track.path) for track in self.tracks],
@@ -129,11 +149,14 @@ class MusicPlayer(tk.Tk):
                 "recent_tracks": self.recent_paths[:MAX_RECENT_TRACKS],
                 "volume": self.controller.snapshot().volume,
                 "muted_volume_backup": self.controller.snapshot().muted_volume_backup,
+                "is_muted": self.controller.snapshot().is_muted,
                 "shuffle_enabled": self.controller.snapshot().shuffle_enabled,
                 "repeat_mode": self.controller.snapshot().repeat_mode,
                 "show_favorites_only": bool(self.show_favorites_only_var.get()) if hasattr(self, "show_favorites_only_var") else False,
                 "overlay_visible": bool(self.overlay_visible_var.get()) if hasattr(self, "overlay_visible_var") else False,
                 "overlay_layout": self._overlay_layout,
+                "widgets": self.widget_manager.export_config(),
+                "lyric_offsets": self._lyric_offsets,
             }
 
             CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -176,6 +199,7 @@ class MusicPlayer(tk.Tk):
             repeat = RepeatMode.OFF
         self.controller = PlaybackController(
             PygameMusicBackend(), volume=self._initial_volume(), muted_volume_backup=backup,
+            is_muted=bool(self.config_data.get("is_muted", False)),
             shuffle_enabled=bool(self.config_data.get("shuffle_enabled", False)), repeat_mode=repeat,
         )
         self.controller.start()
@@ -223,8 +247,14 @@ class MusicPlayer(tk.Tk):
         self.waveforms = WaveformService()
         self.lyrics = LyricsService()
         self.overlay: Optional[DesktopOverlay] = None
-        raw_overlay_layout = self.config_data.get("overlay_layout", {})
-        self._overlay_layout: dict[str, object] = dict(raw_overlay_layout) if isinstance(raw_overlay_layout, dict) else {}
+        self.desktop_lyrics: Optional[DesktopLyrics] = None
+        self.desktop_artwork: Optional[DesktopArtwork] = None
+        self.desktop_controls: Optional[DesktopControls] = None
+        self.desktop_metadata: Optional[DesktopMetadata] = None
+        self.widget_manager = WidgetManager(self.config_data, self._schedule_config_save)
+        self._overlay_layout = self.widget_manager.overlay_layout()
+        raw_offsets = self.config_data.get("lyric_offsets", {})
+        self._lyric_offsets: dict[str, float] = dict(raw_offsets) if isinstance(raw_offsets, dict) else {}
         self._main_art_request: int | None = None
         self.album_art_request_id = 0
 
@@ -301,6 +331,10 @@ class MusicPlayer(tk.Tk):
         self.volume_var = tk.DoubleVar(value=self._initial_volume())
         self.show_favorites_only_var = tk.BooleanVar(value=bool(self.config_data.get("show_favorites_only", False)))
         self.overlay_visible_var = tk.BooleanVar(value=False)
+        self.desktop_lyrics_visible_var = tk.BooleanVar(value=False)
+        self.desktop_artwork_visible_var = tk.BooleanVar(value=False)
+        self.desktop_controls_visible_var = tk.BooleanVar(value=False)
+        self.desktop_metadata_visible_var = tk.BooleanVar(value=False)
 
         self._build_menu()
         self._build_main_frames()
@@ -362,6 +396,25 @@ class MusicPlayer(tk.Tk):
             label="Show Desktop Overlay", variable=self.overlay_visible_var,
             command=lambda: self._set_overlay_visible(bool(self.overlay_visible_var.get())),
         )
+        view_menu.add_checkbutton(
+            label="Show Desktop Lyrics", variable=self.desktop_lyrics_visible_var,
+            command=lambda: self._set_desktop_lyrics_visible(bool(self.desktop_lyrics_visible_var.get())),
+        )
+        view_menu.add_checkbutton(
+            label="Show Desktop Artwork", variable=self.desktop_artwork_visible_var,
+            command=lambda: self._set_desktop_artwork_visible(bool(self.desktop_artwork_visible_var.get())),
+        )
+        view_menu.add_command(label="Reset Desktop Artwork Placement", command=self._reset_desktop_artwork_placement)
+        view_menu.add_checkbutton(
+            label="Show Desktop Controls", variable=self.desktop_controls_visible_var,
+            command=lambda: self._set_desktop_controls_visible(bool(self.desktop_controls_visible_var.get())),
+        )
+        view_menu.add_command(label="Reset Desktop Controls Placement", command=self._reset_desktop_controls_placement)
+        view_menu.add_checkbutton(
+            label="Show Desktop Metadata", variable=self.desktop_metadata_visible_var,
+            command=lambda: self._set_desktop_metadata_visible(bool(self.desktop_metadata_visible_var.get())),
+        )
+        view_menu.add_command(label="Reset Desktop Metadata Placement", command=self._reset_desktop_metadata_placement)
         menubar.add_cascade(label="View", menu=view_menu)
 
         self.recent_menu = self._dark_menu(menubar)
@@ -390,20 +443,127 @@ class MusicPlayer(tk.Tk):
             return
         self.overlay_visible_var.set(visible)
         if visible:
-            if self.overlay is None:
+            # Preserve callers that explicitly close/reset the legacy overlay handle.
+            if self.overlay is None and self.widget_manager.get_widget(OVERLAY_ID) is not None:
+                self.widget_manager.unregister(OVERLAY_ID)
+                self.widget_manager.update_overlay_layout(self._overlay_layout)
+            if self.widget_manager.get_widget(OVERLAY_ID) is None:
                 self.overlay = DesktopOverlay(
                     self, self.controller, self.artwork, self.waveforms, self.lyrics,
                     on_hide=lambda: self._set_overlay_visible(False),
-                    initial_layout=self._overlay_layout,
+                    initial_layout=self.widget_manager.overlay_layout(),
                     on_layout_changed=self._overlay_layout_changed,
+                    initial_lyric_offsets=self._lyric_offsets,
+                    on_lyric_offsets_changed=self._lyric_offsets_changed,
                 )
-            self.overlay.show()
-        elif self.overlay is not None:
-            self.overlay.hide()
+                self.widget_manager.register(OVERLAY_ID, self.overlay)
+            self.widget_manager.show(OVERLAY_ID)
+        else:
+            self.widget_manager.hide(OVERLAY_ID)
         self._schedule_config_save()
 
     def _overlay_layout_changed(self, layout: dict[str, object]) -> None:
-        self._overlay_layout = dict(layout)
+        self.widget_manager.update_overlay_layout(layout)
+        self._overlay_layout = self.widget_manager.overlay_layout()
+        self._schedule_config_save()
+
+    def _lyric_offsets_changed(self, offsets: dict[str, float]) -> None:
+        self._lyric_offsets = dict(offsets)
+        if self.overlay is not None:
+            self.overlay.apply_lyric_offsets(offsets)
+        for widget_id, record in self.widget_manager.export_config()["instances"].items():
+            if isinstance(record, dict) and record.get("type") == "desktop_lyrics":
+                widget = self.widget_manager.get_widget(widget_id)
+                if widget is not None:
+                    widget.apply_lyric_offsets(offsets)
+        self._schedule_config_save()
+
+    def _set_desktop_lyrics_visible(self, visible: bool, widget_id: str = LYRICS_WIDGET_ID) -> None:
+        if self.shutting_down:
+            return
+        if widget_id == LYRICS_WIDGET_ID:
+            self.desktop_lyrics_visible_var.set(visible)
+        if visible:
+            widget = self.widget_manager.get_widget(widget_id)
+            if widget is None:
+                widget = DesktopLyrics(self, widget_id, self.widget_manager, self.controller,
+                                       self.lyrics, self._lyric_offsets, self._lyric_offsets_changed,
+                                       lambda: self._set_desktop_lyrics_visible(False, widget_id))
+                self.widget_manager.register(widget_id, widget, "desktop_lyrics")
+            if widget_id == LYRICS_WIDGET_ID:
+                self.desktop_lyrics = widget
+            self.widget_manager.show(widget_id)
+        else:
+            self.widget_manager.hide(widget_id)
+        self._schedule_config_save()
+
+    def _reset_desktop_artwork_placement(self) -> None:
+        self._set_desktop_artwork_visible(True)
+        if self.desktop_artwork is not None:
+            self.desktop_artwork.reset_placement()
+
+    def _set_desktop_artwork_visible(self, visible: bool, widget_id: str = ARTWORK_WIDGET_ID) -> None:
+        if self.shutting_down:
+            return
+        if widget_id == ARTWORK_WIDGET_ID:
+            self.desktop_artwork_visible_var.set(visible)
+        if visible:
+            widget = self.widget_manager.get_widget(widget_id)
+            if widget is None:
+                widget = DesktopArtwork(self, widget_id, self.widget_manager, self.controller,
+                                        self.artwork, lambda: self._set_desktop_artwork_visible(False, widget_id))
+                self.widget_manager.register(widget_id, widget, "desktop_artwork")
+            if widget_id == ARTWORK_WIDGET_ID:
+                self.desktop_artwork = widget
+            self.widget_manager.show(widget_id)
+        else:
+            self.widget_manager.hide(widget_id)
+        self._schedule_config_save()
+
+    def _reset_desktop_controls_placement(self) -> None:
+        self._set_desktop_controls_visible(True)
+        if self.desktop_controls is not None:
+            self.desktop_controls.reset_placement()
+
+    def _set_desktop_controls_visible(self, visible: bool, widget_id: str = CONTROLS_WIDGET_ID) -> None:
+        if self.shutting_down:
+            return
+        if widget_id == CONTROLS_WIDGET_ID:
+            self.desktop_controls_visible_var.set(visible)
+        if visible:
+            widget = self.widget_manager.get_widget(widget_id)
+            if widget is None:
+                widget = DesktopControls(self, widget_id, self.widget_manager, self.controller,
+                                         lambda: self._set_desktop_controls_visible(False, widget_id))
+                self.widget_manager.register(widget_id, widget, "desktop_controls")
+            if widget_id == CONTROLS_WIDGET_ID:
+                self.desktop_controls = widget
+            self.widget_manager.show(widget_id)
+        else:
+            self.widget_manager.hide(widget_id)
+        self._schedule_config_save()
+
+    def _reset_desktop_metadata_placement(self) -> None:
+        self._set_desktop_metadata_visible(True)
+        if self.desktop_metadata is not None:
+            self.desktop_metadata.reset_placement()
+
+    def _set_desktop_metadata_visible(self, visible: bool, widget_id: str = METADATA_WIDGET_ID) -> None:
+        if self.shutting_down:
+            return
+        if widget_id == METADATA_WIDGET_ID:
+            self.desktop_metadata_visible_var.set(visible)
+        if visible:
+            widget = self.widget_manager.get_widget(widget_id)
+            if widget is None:
+                widget = DesktopMetadata(self, widget_id, self.widget_manager, self.controller,
+                                         lambda: self._set_desktop_metadata_visible(False, widget_id))
+                self.widget_manager.register(widget_id, widget, "desktop_metadata")
+            if widget_id == METADATA_WIDGET_ID:
+                self.desktop_metadata = widget
+            self.widget_manager.show(widget_id)
+        else:
+            self.widget_manager.hide(widget_id)
         self._schedule_config_save()
 
     def _build_main_frames(self) -> None:
@@ -557,7 +717,6 @@ class MusicPlayer(tk.Tk):
         self.volume_label.pack(side="left", padx=(2, 6))
         self.mute_button = ttk.Button(toggle_frame, text="Mute", command=self._toggle_mute, width=8)
         self.mute_button.pack(side="left", padx=4)
-        self._set_volume_from_slider(str(self.volume_var.get()))
 
         progress_frame = ttk.Frame(self)
         progress_frame.grid(row=4, column=0, sticky="ew", pady=6, padx=8)
@@ -2367,7 +2526,7 @@ class MusicPlayer(tk.Tk):
         finally:
             self._syncing_volume = False
         self.volume_label.config(text=f"{round(state.volume * 100)}%")
-        self.mute_button.config(text="Unmute" if state.volume <= 0 else "Mute")
+        self.mute_button.config(text="Unmute" if state.is_muted else "Restore Volume" if state.volume <= 0 else "Mute")
         if state.track:
             self.title(f"{'▶' if state.status == 'playing' else '⏸'} {state.track.filename}")
         else:
@@ -2807,12 +2966,20 @@ class MusicPlayer(tk.Tk):
                 setattr(self, job_name, None)
         if self.import_active_process is not None and self.import_active_process.poll() is None:
             self._terminate_process_tree(self.import_active_process)
+        for widget_id, record in self.widget_manager.export_config()["instances"].items():
+            if isinstance(record, dict) and record.get("type") in ("desktop_artwork", "desktop_controls", "desktop_metadata"):
+                widget = self.widget_manager.get_widget(widget_id)
+                if widget is not None:
+                    widget._persist_geometry()
         self._save_config()
         self.scan_job_queue.put(None)
         logging.info("Shutting down player.")
-        if self.overlay is not None:
-            self.overlay.close()
-            self.overlay = None
+        self.widget_manager.close()
+        self.overlay = None
+        self.desktop_lyrics = None
+        self.desktop_artwork = None
+        self.desktop_controls = None
+        self.desktop_metadata = None
         self.artwork.cancel(self._main_art_request)
         self.artwork.close()
         self.waveforms.close()

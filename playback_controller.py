@@ -78,6 +78,7 @@ class PlaybackSnapshot:
     duration_s: float
     volume: float
     muted_volume_backup: float
+    is_muted: bool
     shuffle_enabled: bool
     repeat_mode: int
 
@@ -161,6 +162,7 @@ class PlaybackController:
         *,
         volume: float = 0.7,
         muted_volume_backup: float = 0.7,
+        is_muted: bool = False,
         shuffle_enabled: bool = False,
         repeat_mode: int = RepeatMode.OFF,
     ) -> None:
@@ -175,6 +177,7 @@ class PlaybackController:
         self.seek_offset_secs = 0.0
         self.volume = max(0.0, min(1.0, float(volume)))
         self.muted_volume_backup = max(0.01, min(1.0, float(muted_volume_backup)))
+        self.is_muted = bool(is_muted and self.volume == 0)
         self.shuffle_enabled = bool(shuffle_enabled)
         self.repeat_mode = repeat_mode if repeat_mode in (0, 1, 2) else RepeatMode.OFF
         self.shuffle_order: list[int] | None = None
@@ -200,7 +203,7 @@ class PlaybackController:
             self._queue_snapshot, self.queue_revision, self.current_index, track,
             self.track_generation, self.status, self.position_s,
             float(track.duration) if track else 0.0, self.volume,
-            self.muted_volume_backup, self.shuffle_enabled, self.repeat_mode,
+            self.muted_volume_backup, self.is_muted, self.shuffle_enabled, self.repeat_mode,
         )
 
     def _subscribe(self, listeners: list, callback: Callable, replay: bool = False) -> Callable[[], None]:
@@ -450,6 +453,7 @@ class PlaybackController:
             self._fail("set_volume", "volume_failed", err, self._active_path())
             return
         self.volume = target
+        self.is_muted = False
         if target > 0:
             self.muted_volume_backup = target
         self._notify_state()
@@ -458,7 +462,17 @@ class PlaybackController:
         self.set_volume(self.volume + delta)
 
     def toggle_mute(self) -> None:
-        self.set_volume(0.0 if self.volume else self.muted_volume_backup)
+        if self.is_muted or self.volume == 0:
+            self.set_volume(self.muted_volume_backup)
+        else:
+            try:
+                self.backend.set_volume(0.0)
+            except Exception as err:
+                self._fail("set_volume", "volume_failed", err, self._active_path())
+                return
+            self.volume = 0.0
+            self.is_muted = True
+            self._notify_state()
 
     def poll(self) -> None:
         if self._closed or not self._started:

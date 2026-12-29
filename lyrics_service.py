@@ -23,12 +23,27 @@ from urllib.request import Request, urlopen
 from playback_controller import TrackSnapshot
 
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 CACHE_MISS_TTL_SECONDS = 6 * 60 * 60
 DEFAULT_CACHE_DIR = Path.home() / ".offline_music_player_cache" / "lyrics"
 _STAMP = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _OFFSET = re.compile(r"^\[offset:([+-]?\d+)\]$", re.IGNORECASE)
 _META = re.compile(r"^\[[a-z]+:.*\]$", re.IGNORECASE)
+_PAGE_HEADING = re.compile(r"^\s*\d+\s+Contributors?.{0,120}?Lyrics", re.IGNORECASE | re.DOTALL)
+
+
+def usable_lyrics(text: str) -> bool:
+    """Reject recognizable web-page copy rather than attempting to clean it."""
+    content = text.strip()
+    return bool(content) and not _PAGE_HEADING.search(content)
+
+
+def _remove_cache_file(path: Path | None) -> None:
+    if path is not None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +204,24 @@ def fetch_lrclib(track: TrackSnapshot) -> dict | None:
     return matches[0] if matches else None
 
 
+def fetch_lrclib_candidates(track: TrackSnapshot) -> tuple[dict, ...]:
+    title = track.title or track.path.stem
+    if not title or not track.artist:
+        return ()
+    rows = _get_json("https://lrclib.net/api/search?" + urlencode({"track_name": title, "artist_name": track.artist}))
+    if not isinstance(rows, list):
+        return ()
+    matches = []
+    for row in rows:
+        if not isinstance(row, dict) or not _candidate_matches(row, track):
+            continue
+        synced, plain = row.get("syncedLyrics"), row.get("plainLyrics")
+        timed = isinstance(synced, str) and usable_lyrics(synced) and bool(parse_lrc(synced).lines)
+        if timed or isinstance(plain, str) and usable_lyrics(plain):
+            matches.append(row)
+    return tuple(matches)
+
+
 class LyricsService:
     def __init__(self, *, cache_dir: Path = DEFAULT_CACHE_DIR,
                  embedded_reader: Callable[[TrackSnapshot], str | None] = read_embedded_lyrics,
@@ -196,9 +229,12 @@ class LyricsService:
         self.cache_dir = cache_dir
         self.embedded_reader = embedded_reader
         self.provider = provider
-        self._jobs: queue.Queue[tuple[int, TrackSnapshot, bool] | None] = queue.Queue()
-        self._results: queue.Queue[tuple[int, LyricsResult]] = queue.Queue()
-        self._callbacks: dict[int, Callable[[LyricsResult], None]] = {}
+        self._jobs: queue.Queue[tuple[int, TrackSnapshot, str, dict | None] | None] = queue.Queue()
+        self._results: queue.Queue[tuple[int, object]] = queue.Queue()
+        self._callbacks: dict[int, Callable] = {}
+        self._inflight: dict[tuple[object, ...], list[int]] = {}
+        self._updates: list[Callable[[TrackSnapshot, LyricsResult], None]] = []
+        self._notifications: queue.Queue[tuple[TrackSnapshot, LyricsResult]] = queue.Queue()
         self._next_id = 0
         self._closed = False
         self._provider_available_at = 0.0
@@ -206,41 +242,81 @@ class LyricsService:
         self._worker.start()
 
     def request(self, track: TrackSnapshot, callback: Callable[[LyricsResult], None]) -> int:
-        return self._submit(track, callback, False)
+        return self._submit(track, callback, "normal")
 
     def search_again(self, track: TrackSnapshot, callback: Callable[[LyricsResult], None]) -> int:
         """Force an online lookup; Phase 6 exposes this action in the lyrics view."""
-        return self._submit(track, callback, True)
+        return self._submit(track, callback, "online")
 
-    def _submit(self, track: TrackSnapshot, callback: Callable[[LyricsResult], None], force_online: bool) -> int:
+    def search_candidates(self, track: TrackSnapshot, callback: Callable[[tuple[dict, ...]], None]) -> int:
+        return self._submit(track, callback, "candidates")
+
+    def select_candidate(self, track: TrackSnapshot, candidate: dict,
+                         callback: Callable[[LyricsResult], None]) -> int:
+        return self._submit(track, callback, "select", candidate)
+
+    def _submit(self, track: TrackSnapshot, callback: Callable, mode: str, candidate: dict | None = None) -> int:
         if self._closed:
             return -1
         self._next_id += 1
         self._callbacks[self._next_id] = callback
-        self._jobs.put((self._next_id, track, force_online))
+        if mode == "normal":
+            key = self._identity(track)
+            if key in self._inflight:
+                self._inflight[key].append(self._next_id)
+                return self._next_id
+            self._inflight[key] = [self._next_id]
+        self._jobs.put((self._next_id, track, mode, candidate))
         return self._next_id
+
+    @staticmethod
+    def _identity(track: TrackSnapshot) -> tuple[object, ...]:
+        return (track.normalized_path, track.file_size, track.mtime_ns,
+                track.title, track.artist, track.album, track.duration)
+
+    def subscribe_updates(self, callback: Callable[[TrackSnapshot, LyricsResult], None]) -> Callable[[], None]:
+        """Selected/forced lyrics changes, delivered by drain on the GUI thread."""
+        self._updates.append(callback)
+
+        def unsubscribe() -> None:
+            if callback in self._updates:
+                self._updates.remove(callback)
+
+        return unsubscribe
 
     def cancel(self, request_id: int | None) -> None:
         if request_id is not None:
             self._callbacks.pop(request_id, None)
 
-    def _cache_path(self, track: TrackSnapshot) -> Path:
+    def _cache_path(self, track: TrackSnapshot, version: int = CACHE_VERSION) -> Path:
         identity = "\0".join((track.path.resolve().as_posix().casefold(), str(track.file_size),
                                str(track.mtime_ns), track.title, track.artist, track.album,
-                               str(track.duration), str(CACHE_VERSION)))
+                               str(track.duration), str(version)))
         return self.cache_dir / (hashlib.sha256(identity.encode()).hexdigest() + ".json")
 
-    def _read_cache(self, path: Path) -> LyricsResult | None:
+    def _read_cache(self, path: Path, version: int = CACHE_VERSION,
+                    track: TrackSnapshot | None = None) -> LyricsResult | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("version") != CACHE_VERSION or data.get("status") not in ("found", "instrumental", "unavailable"):
+            if data.get("version") != version or data.get("status") not in ("found", "instrumental", "unavailable"):
                 return None
+            if track is not None:
+                source = data.get("source")
+                if not isinstance(source, dict) or (source.get("path"), source.get("size"), source.get("mtime_ns")) != (
+                        str(track.path.resolve()), track.file_size, track.mtime_ns):
+                    return None
             if data["status"] == "unavailable":
                 cached_at = float(data["cached_at"])
                 if not math.isfinite(cached_at) or time.time() - cached_at >= CACHE_MISS_TTL_SECONDS:
                     return None
             lines = tuple(LyricLine(float(row[0]), str(row[1])) for row in data["lines"])
             if any(not math.isfinite(line.time_s) or line.time_s < 0 or line.time_s > 86400 for line in lines):
+                return None
+            if any(not usable_lyrics(line.text) for line in lines if line.text):
+                return None
+            if data["status"] == "found" and not (lines or usable_lyrics(str(data["plain_text"]))):
+                return None
+            if data["plain_text"] and not usable_lyrics(str(data["plain_text"])):
                 return None
             return LyricsResult(data["status"], "cache", lines, str(data["plain_text"]),
                                 data.get("provider_id"))
@@ -273,12 +349,19 @@ class LyricsService:
         return result
 
     def _resolve(self, track: TrackSnapshot, force_online: bool) -> LyricsResult:
+        local_plain: LyricsResult | None = None
+        cached: LyricsResult | None = None
+        legacy_plain = False
+        legacy_path: Path | None = None
         if not force_online:
             for source, content in (("embedded", self.embedded_reader(track)),):
-                if content:
+                if content and usable_lyrics(content):
                     parsed = parse_lrc(content)
                     if parsed.status == "found":
-                        return LyricsResult("found", source, parsed.lines, parsed.plain_text)
+                        local = LyricsResult("found", source, parsed.lines, parsed.plain_text)
+                        if local.lines:
+                            return local
+                        local_plain = local
             for suffix in (".lrc", ".txt"):
                 path = track.path.with_suffix(suffix)
                 try:
@@ -291,23 +374,47 @@ class LyricsService:
                 except OSError:
                     continue
                 parsed = parse_lrc(content)
-                if parsed.status == "found":
-                    return LyricsResult("found", "sidecar", parsed.lines, parsed.plain_text)
-            cached = self._read_cache(self._cache_path(track))
-            if cached is not None:
+                if parsed.status == "found" and usable_lyrics(content):
+                    if suffix == ".lrc" and not parsed.lines:
+                        continue
+                    local = LyricsResult("found", "sidecar", parsed.lines, parsed.plain_text)
+                    if local.lines:
+                        return local
+                    if local_plain is None:
+                        local_plain = local
+            cached = self._read_cache(self._cache_path(track), track=track)
+            if cached is None:
+                legacy_path = self._cache_path(track, 1)
+                cached = self._read_cache(legacy_path, 1, track)
+                if cached is not None:
+                    legacy_plain = cached.status == "found" and not cached.lines
+                    if not legacy_plain:
+                        self._write_cache(self._cache_path(track), track, cached)
+                if not legacy_plain and legacy_path.exists():
+                    _remove_cache_file(legacy_path)
+            if cached is not None and cached.lines:
                 return cached
+            if cached is not None and not legacy_plain:
+                return local_plain or cached
         if time.monotonic() < self._provider_available_at:
-            return LyricsResult("rate_limited", "none", message="Lyrics provider is cooling down")
+            return local_plain or cached or LyricsResult("rate_limited", "none", message="Lyrics provider is cooling down")
         try:
             candidate = self.provider(track)
         except ProviderRateLimited as err:
             self._provider_available_at = time.monotonic() + retry_after_seconds(err.retry_after)
-            return LyricsResult("rate_limited", "none", message=str(err))
+            return local_plain or cached or LyricsResult("rate_limited", "none", message=str(err))
         except (HTTPError, URLError, OSError, ValueError, TimeoutError) as err:
             logging.debug("Lyrics lookup failed for %s: %s", track.path, err)
-            return LyricsResult("error", "none", message=str(err))
+            return local_plain or cached or LyricsResult("error", "none", message=str(err))
         if not isinstance(candidate, dict):
-            return self._cache_unavailable(track)
+            if legacy_plain and cached is not None:
+                self._write_cache(self._cache_path(track), track, cached)
+                result = local_plain or cached
+            else:
+                unavailable = self._cache_unavailable(track)
+                result = local_plain or cached or unavailable
+            _remove_cache_file(legacy_path)
+            return result
         try:
             provider_id = int(candidate["id"]) if candidate.get("id") is not None else None
         except (TypeError, ValueError):
@@ -318,15 +425,40 @@ class LyricsService:
             synced = candidate.get("syncedLyrics")
             plain = candidate.get("plainLyrics")
             parsed = parse_lrc(synced) if isinstance(synced, str) and synced.strip() else LyricsResult("unavailable", "none")
-            if parsed.status == "found" and parsed.lines:
+            if parsed.status == "found" and parsed.lines and usable_lyrics(synced):
                 result = LyricsResult("found", "lrclib", parsed.lines,
-                                      plain if isinstance(plain, str) and plain.strip() else parsed.plain_text, provider_id)
-            elif isinstance(plain, str) and plain.strip():
+                                      plain if isinstance(plain, str) and usable_lyrics(plain) else parsed.plain_text, provider_id)
+            elif isinstance(plain, str) and usable_lyrics(plain):
                 result = LyricsResult("found", "lrclib", plain_text=plain.strip(), provider_id=provider_id)
-            elif parsed.plain_text:
-                result = LyricsResult("found", "lrclib", plain_text=parsed.plain_text, provider_id=provider_id)
             else:
-                return self._cache_unavailable(track)
+                if legacy_plain and cached is not None:
+                    self._write_cache(self._cache_path(track), track, cached)
+                    result = local_plain or cached
+                else:
+                    unavailable = self._cache_unavailable(track)
+                    result = local_plain or cached or unavailable
+                _remove_cache_file(legacy_path)
+                return result
+        self._write_cache(self._cache_path(track), track, result)
+        _remove_cache_file(legacy_path)
+        return result if result.lines else (local_plain or result)
+
+    def _select_candidate(self, track: TrackSnapshot, candidate: dict | None) -> LyricsResult:
+        if not isinstance(candidate, dict) or not _candidate_matches(candidate, track):
+            return LyricsResult("unavailable", "none")
+        synced, plain = candidate.get("syncedLyrics"), candidate.get("plainLyrics")
+        parsed = parse_lrc(synced) if isinstance(synced, str) and usable_lyrics(synced) else LyricsResult("unavailable", "none")
+        try:
+            provider_id = int(candidate["id"])
+        except (KeyError, TypeError, ValueError):
+            provider_id = None
+        if parsed.lines:
+            result = LyricsResult("found", "lrclib", parsed.lines,
+                                  plain if isinstance(plain, str) and usable_lyrics(plain) else parsed.plain_text, provider_id)
+        elif isinstance(plain, str) and usable_lyrics(plain):
+            result = LyricsResult("found", "lrclib", plain_text=plain.strip(), provider_id=provider_id)
+        else:
+            return LyricsResult("unavailable", "none")
         self._write_cache(self._cache_path(track), track, result)
         return result
 
@@ -335,30 +467,55 @@ class LyricsService:
             job = self._jobs.get()
             if job is None:
                 return
-            request_id, track, force_online = job
-            if self._closed or request_id not in self._callbacks:
+            request_id, track, mode, candidate = job
+            if self._closed or (request_id not in self._callbacks and
+                                not (mode == "normal" and any(i in self._callbacks for i in self._inflight.get(self._identity(track), ())))):
+                if mode == "normal":
+                    self._inflight.pop(self._identity(track), None)
                 continue
             try:
-                result = self._resolve(track, force_online)
+                if mode == "candidates":
+                    result = fetch_lrclib_candidates(track)
+                elif mode == "select":
+                    result = self._select_candidate(track, candidate)
+                else:
+                    result = self._resolve(track, mode == "online")
             except Exception as err:
                 logging.exception("Unexpected lyrics lookup failure for %s", track.path)
-                result = LyricsResult("error", "none", message=str(err))
-            self._results.put((request_id, result))
+                result = () if mode == "candidates" else LyricsResult("error", "none", message=str(err))
+            if mode == "normal":
+                key = self._identity(track)
+                for subscriber_id in self._inflight.pop(key, (request_id,)):
+                    self._results.put((subscriber_id, result))
+            else:
+                self._results.put((request_id, result))
+                if mode in ("online", "select") and result.status == "found":
+                    self._notifications.put((track, result))
 
     def drain(self) -> None:
         while True:
             try:
                 request_id, result = self._results.get_nowait()
             except queue.Empty:
-                return
+                break
             callback = self._callbacks.pop(request_id, None)
             if callback is not None and not self._closed:
                 callback(result)
+        while True:
+            try:
+                track, result = self._notifications.get_nowait()
+            except queue.Empty:
+                return
+            if not self._closed:
+                for callback in tuple(self._updates):
+                    callback(track, result)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._callbacks.clear()
+        self._updates.clear()
+        self._inflight.clear()
         self._jobs.put(None)
         self._worker.join(timeout=2)

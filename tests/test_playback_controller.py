@@ -203,8 +203,30 @@ class PlaybackControllerTests(unittest.TestCase):
         self.player.set_volume(0.4)
         self.player.toggle_mute()
         self.assertEqual((self.player.snapshot().volume, self.backend.volume), (0.0, 0.0))
+        self.assertTrue(self.player.snapshot().is_muted)
         self.player.toggle_mute()
         self.assertEqual(self.player.snapshot().volume, 0.4)
+        self.assertFalse(self.player.snapshot().is_muted)
+        self.player.set_volume(0)
+        self.assertFalse(self.player.snapshot().is_muted)
+        self.player.toggle_mute()
+        self.assertEqual(self.player.snapshot().volume, 0.4)
+
+    def test_saved_mute_state_is_distinct_from_zero_volume(self):
+        restored = PlaybackController(self.backend, volume=0, muted_volume_backup=0.6, is_muted=True)
+        self.assertTrue(restored.snapshot().is_muted)
+        restored.toggle_mute()
+        self.assertEqual(restored.snapshot().volume, 0.6)
+        self.assertFalse(restored.snapshot().is_muted)
+        self.player.set_volume(0)
+        self.assertFalse(self.player.snapshot().is_muted)
+
+    def test_toggle_mute_emits_one_authoritative_state(self):
+        states = []
+        self.player.subscribe_state(states.append)
+        self.player.toggle_mute()
+        self.assertEqual(len(states), 2)
+        self.assertTrue(states[-1].is_muted)
 
     def test_state_and_position_notifications_are_separate(self):
         states, positions = [], []

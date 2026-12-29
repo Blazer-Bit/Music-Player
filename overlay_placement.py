@@ -1,4 +1,4 @@
-"""Windows monitor work-area discovery and durable overlay placement."""
+"""Windows monitor work-area discovery and placement for any desktop widget."""
 
 from __future__ import annotations
 
@@ -53,6 +53,24 @@ def enable_per_monitor_dpi_awareness() -> bool:
         return bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
     except (AttributeError, OSError):
         return False
+
+
+def window_dpi_scale(window_id: int, *, fallback_dpi: float = 96.0) -> float:
+    """Convert 96-DPI logical sizes to this window's physical-pixel geometry."""
+    dpi = fallback_dpi
+    if sys.platform == 'win32':
+        try:
+            get_dpi = ctypes.windll.user32.GetDpiForWindow
+            get_dpi.argtypes = [ctypes.c_void_p]
+            get_dpi.restype = ctypes.c_uint
+            dpi = get_dpi(window_id) or fallback_dpi
+        except (AttributeError, OSError):
+            pass
+    try:
+        dpi = float(dpi)
+        return dpi / 96 if math.isfinite(dpi) and dpi > 0 else 1.0
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
 
 
 def monitor_work_areas() -> list[MonitorWorkArea]:
@@ -164,6 +182,8 @@ def save_layout(rect: Rect, work_area: MonitorWorkArea, *, scale: float) -> dict
         "x_ratio": (rect.x - work_area.left) / available_width,
         "y_ratio": (rect.y - work_area.top) / available_height,
         "scale": clamp_scale(scale),
+        "width": rect.width,
+        "height": rect.height,
     }
 
 
@@ -182,3 +202,14 @@ def restore_rect(layout: Mapping[str, object] | None, monitors: Sequence[Monitor
         width,
         height,
     ), work_area)
+
+
+def center_rect(rect: Rect, layout: Mapping[str, object], monitors: Sequence[MonitorWorkArea]) -> Rect:
+    """Center on the containing monitor, or the saved/primary recovery monitor."""
+    monitor = monitor_for_rect(rect, monitors)
+    center_x, center_y = rect.x + rect.width // 2, rect.y + rect.height // 2
+    if not (monitor.left <= center_x < monitor.right and monitor.top <= center_y < monitor.bottom):
+        anchor = restore_rect({**layout, 'x_ratio': .5, 'y_ratio': .5}, monitors, width=1, height=1)
+        monitor = monitor_for_rect(anchor, monitors)
+    return restore_rect({'monitor': monitor.name, 'x_ratio': .5, 'y_ratio': .5}, monitors,
+                        width=min(rect.width, monitor.width), height=min(rect.height, monitor.height))

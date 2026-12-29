@@ -9,6 +9,7 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+.test-dependencies/
 
 # Local settings, caches, logs, and editor state
 .env

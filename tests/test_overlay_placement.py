@@ -15,6 +15,29 @@ LEFT = MonitorWorkArea("LEFT", -1280, 0, 0, 1024)
 
 
 class OverlayPlacementTests(unittest.TestCase):
+    def test_center_rect_reuses_current_or_saved_monitor_and_clamps_size(self):
+        from overlay_placement import center_rect
+        self.assertEqual(center_rect(Rect(-1200, 100, 300, 200), {}, [PRIMARY, LEFT]), Rect(-790, 412, 300, 200))
+        self.assertEqual(center_rect(Rect(-5000, -5000, 300, 200), {'monitor': 'REMOVED'}, [PRIMARY, LEFT]), Rect(810, 420, 300, 200))
+        self.assertEqual(center_rect(Rect(-5000, -5000, 2000, 1500), {'monitor': 'LEFT'}, [PRIMARY, LEFT]), Rect(-1280, 0, 1280, 1024))
+
+    def test_window_dpi_scale_uses_windows_dpi_and_falls_back_on_invalid_handle(self):
+        from unittest.mock import Mock, patch
+        import overlay_placement
+        api = Mock(return_value=144)
+        with patch.object(overlay_placement.sys, 'platform', 'win32'), patch.object(overlay_placement.ctypes, 'windll', create=True) as libraries:
+            libraries.user32.GetDpiForWindow = api
+            self.assertEqual(overlay_placement.window_dpi_scale(123), 1.5)
+            api.return_value = 0
+            self.assertEqual(overlay_placement.window_dpi_scale(123, fallback_dpi=192), 2)
+
+    def test_window_dpi_scale_invalid_fallback_is_safe(self):
+        from unittest.mock import patch
+        import overlay_placement
+        with patch.object(overlay_placement.sys, 'platform', 'other'):
+            for value in ('bad', float('nan'), float('inf'), 0, -10):
+                self.assertEqual(overlay_placement.window_dpi_scale(123, fallback_dpi=value), 1)
+
     def test_clamp_rect_keeps_entire_overlay_in_negative_coordinate_monitor(self):
         rect = clamp_rect(Rect(-1400, 1000, 332, 96), LEFT)
 

@@ -1,4 +1,5 @@
 import json
+import gc
 import os
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import offline_music_player_fixed as player_module
 from playback_controller import RepeatMode
+from tk_test_support import close_player
 
 
 @unittest.skipUnless(sys.platform == "win32", "Phase 0 desktop integration uses Windows Tk")
@@ -29,4 +31,6 @@ class MainWindowPlaybackIntegrationTests(unittest.TestCase):
                     self.assertTrue(saved["shuffle_enabled"])
                     self.assertEqual(saved["repeat_mode"], RepeatMode.ONE)
                 finally:
-                    app._on_close()
+                    close_player(app)
+                    del app
+                    gc.collect()
